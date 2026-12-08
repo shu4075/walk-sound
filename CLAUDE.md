@@ -5,38 +5,34 @@
 
 ## 企画書（仕様の正）
 - `docs/研究案A_気づかないテンポ誘導_企画書.md` — 実装済み（M1〜M5）。M3・M4 は実機確認待ち
-- `docs/研究案C_電車に間に合わせる音楽_企画書.md` — 未実装
-- `docs/研究案D_足音で階段をラクにする_企画書.md` — 未実装
+- `docs/研究案C_電車に間に合わせる音楽_企画書.md` — 実装済み（M1〜M5）。M4 は実機確認待ち。ルートは仮
+- `docs/研究案D_足音で階段をラクにする_企画書.md` — 実装済み（M1〜M4）。M3 は実機と録音待ち。足音は合成の仮
+
+公開ページ：https://shu4075.github.io/walk-sound/ （GitHub `shu4075/walk-sound`。`main` に push すると `.github/workflows/pages.yml` が `dist/` を公開する）
 
 3つは1つのリポジトリ（このフォルダ）にモードとして入れる。`src/gait.js`・`src/beat.js`・`src/log.js` は共通。
 
 ## 作り（守ること）
 - **HTML 1つで動く**。`python3 build.py` が `src/` を `build.py` の `ORDER` の順につなげて `dist/walk.html` と `dist/index.html` を作る。新しいファイルは `ORDER` に足す。
-- 各 `src/*.js` は `(function (root) { ... })(this)` の形で、ブラウザでは `window.名前`、Node では `module.exports`。**画面に依存しない計算は Node でテストできるようにする**（`gait.js` `tempo.js` `modeA.js` がその例）。
-- 時刻はすべて `performance.now()`（ms）。音の予約は `BeatEngine.perfToCtx()` で AudioContext の時刻に直す。
-- 音は Web Audio で合成（外部の音源ファイルなし）。研究案Dの足音だけは録音素材を使う予定（`assets/steps/`）。
-- テスト用フック：`window.__ws`（`mode`、`setConfig()`、`trialCSV()` など）。`?sim=1` でシミュレーター、`?fast=1` で短縮モード。
-- いま `src/app.js` は研究案A専用。C・D を足すときは、設定画面の最初に「モード（A／C／D）」の選択を入れ、進行は `modeC.js`・`modeD.js` に分ける。
+- 各 `src/*.js` は `(function (root) { ... })(this)` の形で、ブラウザでは `window.名前`、Node では `module.exports`。**画面に依存しない計算は Node でテストできるようにする**（`gait.js` `tempo.js` `route.js` `pace.js` `stepsound.js` `modeA/C/D.js` がその例）。
+- 時刻はすべて `performance.now()`（ms）。音の予約は `BeatEngine.perfToCtx()`（D は `StepSound.perfToCtx()`）で AudioContext の時刻に直す。
+- 音は Web Audio で合成（外部の音源ファイルなし）。研究案Dの足音だけは `assets/steps/` に録音を置けばそちらを使う。`routes/*.geojson` と `assets/steps/` は `build.py` が HTML に埋め込む（`window.WS_ROUTES`・`window.WS_STEP_SOUNDS`）。
+- 画面：`src/app.js` が共通の外枠。モードごとの画面は `appA.js`・`appC.js`・`appD.js` が `window.WSModes.A/C/D` に登録する（条件、アンケート、CSV の列、`start()` が返す run オブジェクト）。HTML の部品は `class="m-A m-C"` のように、見せるモードを書く。
+- 記録は全モード同じ場所（localStorage）に `mode` 付きで入れる。試行番号と CSV はモードごと。
+- テスト用フック：`window.__ws`（`mode`（進行のオブジェクト）、`modeId`、`setMode()`、`setConfig()`、`trialCSV()` など）。`?sim=1` でシミュレーター、`?fast=1` で短縮モード、`?mode=C` でモード。C の `setConfig({route: GeoJSON})` でルートを差し替えられる。
 
 ## コマンド
 ```
-node test/gait.test.js
-node test/tempo.test.js
-node test/modeA.test.js
-python3 build.py && python3 test/test_modeA.py   # Playwright。Chrome の場所が違えば executable_path を直す
+python3 test/run_all.py   # build.py → Node のテスト全部（test/*.test.js）→ Playwright 全部（test/test_*.py）
 ```
+Windows で Python がないとき：`uv run --no-project --with playwright python test/run_all.py`。Chrome は `test/_chrome.py` が探す（`CHROME_PATH` で指定も可）。
 全部通ってから次へ進む。
 
-## 次にやること（この順番。A・C・D を全部作り切る）
-**実機確認（iPhone）は作者があとでまとめて行う。待たずに次へ進んでよい。** 各段階でテストを全部通し、コミットしてから次へ。
-
-1. **GitHub に上げて GitHub Pages で公開**する（リポジトリ名 `walk-sound`、`dist/` もコミットに含める）。公開 URL を作者に伝える。
-2. **モードの切り替え**：設定画面の最初に「モード（A／C／D）」を選べるようにし、`app.js` の研究案A専用の部分を `modeA` 用に分ける。A のテスト（`test_modeA.py`）が通ったままにする。
-3. **研究案C**を `docs/研究案C_...企画書.md` の 9章の M1〜M5 の順で作る（`route.js`・`pace.js` から、Node テスト付き。シミュレーターの「にせ GPS」と `test/test_modeC.py` も）。
-   - 実験コースのルートはまだ決まっていない。**仮のルート `routes/sample.geojson`**（約500mの折れ線）を入れておき、作者があとで差し替えられるようにする。
-4. **研究案D**を `docs/研究案D_...企画書.md` の 9章の M1〜M4 の順で作る（`stepsound.js` の予約時刻の計算から）。
-   - 作者の録音した足音はまだない。**Web Audio で合成した仮の足音**（短いノイズ＋低い音のトン）を入れ、`assets/steps/` に WAV を置けばそちらを使うようにしておく。
-5. 最後に `python3 build.py` → 全テスト → コミット → GitHub に push（Pages に反映）。README に C・D の使い方と「実機で確認すること」を足し、作者に**完了の報告**（できたこと、仮のままのもの、実機で確かめてほしいこと）をする。
+## 次にやること
+1〜5（公開、モードの切り替え、研究案C・D の実装、README）は 2026-12-08 に完了。
+- 作者の iPhone での確認待ち（README の「実機で確認すること」）。結果を聞いて直す。
+- 実験コースが決まったら `routes/` を差し替え、録音した足音を `assets/steps/` に入れる。
+- 各研究案の実験版（条件の順番の自動決定など）は、企画書の未決事項を作者に確かめてから。
 
 ## わかっていること・注意
 - claude.ai のアーティファクトでは、モーションセンサーとダウンロードが枠の中で使えないので、実験には使えない。https の自前のページ（GitHub Pages）を使う。
