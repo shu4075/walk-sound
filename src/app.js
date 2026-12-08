@@ -162,6 +162,8 @@
     $('lockHint').innerHTML = c.lockHint + '<br>長押し2秒：ロック解除';
     $('runStats').innerHTML = c.stats.map(([id, label]) => `<div class="stat"><small>${label}</small><b id="${id}">—</b></div>`).join('');
     show('run');
+    $('runTimeline').classList.add('hidden');
+    if (c.onRunShown) c.onRunShown();
     if (!S.sim && run.useLock !== false) showLock(true);
     S.tick = setInterval(() => { if (S.run) { S.run.update(performance.now()); render(); } }, 100);
     render();

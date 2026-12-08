@@ -13,10 +13,10 @@ from pathlib import Path
 ROOT = Path(__file__).parent
 ORDER = [
     "gait.js", "tempo.js", "beat.js", "log.js", "latency.js",
-    "route.js", "pace.js",
-    "modeA.js", "modeC.js",
+    "route.js", "pace.js", "stepsound.js",
+    "modeA.js", "modeC.js", "modeD.js",
     "sim.js",
-    "appA.js", "appC.js",
+    "appA.js", "appC.js", "appD.js",
     "app.js",
 ]
 SOUND_TYPES = {".wav": "audio/wav", ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".ogg": "audio/ogg"}

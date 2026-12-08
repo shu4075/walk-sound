@@ -975,6 +975,218 @@
   else root.Pace = Pace;
 })(this);
 
+// ===== stepsound.js =====
+// stepsound.js — 足音を「予測した着地」に合わせて予約して鳴らす（研究案D の企画書 3章・4章）
+// StepScheduler（予約時刻の計算）は画面に依存しないので Node でもテストできる。
+// StepVoice（音を作って鳴らす）はブラウザ用。assets/steps/ に録音があればそれを、なければ合成した仮の足音を使う。
+(function (root) {
+  'use strict';
+
+  const SCHED_DEFAULTS = {
+    offsetMs: 0,        // ずらし量：0＝ぴったり、−60＝少し早い、＋100＝遅い
+    latencyMs: 0,       // 出力の遅れ（実測した値）。この分だけ先に鳴らし始める
+    stepLagMs: 0,       // 着地検出の遅れ。検出した時刻からこの分さかのぼった時刻を本当の着地とみなす
+    leadMs: 120,        // 鳴らし始める時刻のこれだけ前に予約する（タイマーの遅れに余裕をもたせる）
+    matchFrac: 0.4,     // 着地と予約した音を同じ歩とみなす範囲（着地の間隔に対する割合）
+    maxMisses: 2,       // 予測した着地がこれだけ続けて来なかったら、鳴らすのをやめる
+  };
+
+  // 時刻はすべて performance.now()（ms）
+  //   pred   ：予測した（本当の）着地の時刻
+  //   target ：耳に音が届いてほしい時刻 = pred + offsetMs
+  //   start  ：音を鳴らし始める時刻 = target − latencyMs
+  class StepScheduler {
+    constructor(opt) {
+      this.cfg = Object.assign({}, SCHED_DEFAULTS, opt || {});
+      this.sounds = [];   // {pred, target, start, fallback, matched, missed}
+      this.steps = [];    // {t（検出）, real, cadence, predErr, sound, fallback}
+      this.misses = 0;
+      this.stopped = false;
+    }
+
+    // 少しごとに呼ぶ（20ms くらい）。新しく予約する音の配列を返す
+    tick(now, gait) {
+      const c = this.cfg;
+      const out = [];
+      const p = gait.period();
+      // 来なかった着地を数える
+      for (const s of this.sounds) {
+        if (!s.matched && !s.missed && !s.fallback && isFinite(p) && now > s.pred + c.matchFrac * p + c.stepLagMs) {
+          s.missed = true;
+          this.misses++;
+          if (this.misses >= c.maxMisses) this.stopped = true;
+        }
+      }
+      if (this.stopped || !isFinite(p) || gait.lastStep === null) return out;
+      let pred = gait.lastStep - c.stepLagMs + p;
+      const last = this.lastPredicted();
+      // すでに予約した着地より先の、次の着地
+      while (last !== null && pred <= last + p * 0.5) pred += p;
+      // 最後の着地から2歩ぶん以上先は予約しない（止まっているかもしれないので）
+      if (pred > gait.lastStep - c.stepLagMs + 2.5 * p) return out;
+      const target = pred + c.offsetMs;
+      const start = target - c.latencyMs;
+      if (start - now <= c.leadMs) {
+        if (start < now - 5) {
+          // 間に合わなかった（予測が遅すぎた）。この歩は予約しない
+          this.sounds.push({ pred: pred, target: target, start: start, fallback: false, matched: false, missed: false, skipped: true });
+          return out;
+        }
+        const s = { pred: pred, target: target, start: start, fallback: false, matched: false, missed: false };
+        this.sounds.push(s);
+        out.push(s);
+      }
+      if (this.sounds.length > 64) this.sounds.shift();
+      return out;
+    }
+
+    lastPredicted() {
+      for (let i = this.sounds.length - 1; i >= 0; i--) if (!this.sounds[i].fallback) return this.sounds[i].pred;
+      return null;
+    }
+
+    // 着地を検出したら呼ぶ（gait に入れたあと）。すぐ鳴らす音が必要なら { fallback: その音 } を返す
+    onStep(t, now, gait) {
+      const c = this.cfg;
+      const real = t - c.stepLagMs;
+      const p = gait.period();
+      const win = isFinite(p) ? c.matchFrac * p : 250;
+      let best = null;
+      for (const s of this.sounds) {
+        if (s.fallback || s.matched) continue;
+        if (Math.abs(s.pred - real) <= win && (best === null || Math.abs(s.pred - real) < Math.abs(best.pred - real))) best = s;
+      }
+      this.misses = 0;
+      this.stopped = false;
+      const step = { t: t, real: real, cadence: gait.cadence(t), predErr: NaN, sound: null, fallback: false };
+      if (best && !best.skipped) {
+        best.matched = true;
+        best.missed = false;
+        step.predErr = real - best.pred; // プラス＝予測より遅く着地した
+        step.sound = best;
+      } else {
+        if (best) { best.matched = true; step.predErr = real - best.pred; }
+        // 直前に音が鳴っていない（予約もない）→ その場ですぐ鳴らす
+        const s = { pred: real, target: now + c.latencyMs, start: now, fallback: true, matched: true, missed: false };
+        this.sounds.push(s);
+        step.sound = s;
+        step.fallback = true;
+      }
+      this.steps.push(step);
+      return step.fallback ? { fallback: step.sound, step: step } : { step: step };
+    }
+  }
+
+  // ---------- ここから下はブラウザ用 ----------
+
+  // 足音の加工（企画書 3章）。db は加工の量
+  function toneGains(tone, db) {
+    if (tone === 'light') return { low: -db, high: db };   // 高い音を強め、低い音を弱める
+    if (tone === 'heavy') return { low: db, high: -db };   // 低い音を強め、高い音を弱める
+    return { low: 0, high: 0 };
+  }
+
+  // 0〜1 の決まった乱数（毎回同じ仮の足音になるように）
+  function rng(seed) {
+    let s = seed >>> 0;
+    return () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; };
+  }
+
+  // 合成した仮の足音：短いノイズ（靴と床がこすれる音）＋低い音のトン（体重がのる音）
+  function synthStep(ctx, seed) {
+    const r = rng(seed);
+    const sr = ctx.sampleRate, n = Math.floor(sr * 0.25);
+    const buf = ctx.createBuffer(1, n, sr);
+    const d = buf.getChannelData(0);
+    const f0 = 95 + r() * 30, f1 = 50 + r() * 10;   // トンの高さ（Hz）
+    const thump = 0.75 + r() * 0.2, noise = 0.35 + r() * 0.2;
+    let ph = 0, hp = 0, prev = 0;
+    for (let i = 0; i < n; i++) {
+      const t = i / sr;
+      const f = f1 + (f0 - f1) * Math.exp(-t / 0.03);
+      ph += 2 * Math.PI * f / sr;
+      const low = Math.sin(ph) * Math.exp(-t / 0.045) * thump;
+      // ノイズを少し高い音寄りにする（1次のハイパス）
+      const w = r() * 2 - 1;
+      hp = 0.85 * (hp + w - prev); prev = w;
+      const hi = hp * Math.exp(-t / 0.012) * noise;
+      const attack = Math.min(1, t / 0.002);
+      d[i] = (low + hi) * attack;
+    }
+    return buf;
+  }
+
+  function dataUrlToArrayBuffer(url) {
+    const b64 = url.slice(url.indexOf(',') + 1);
+    if (typeof atob === 'function') {
+      const bin = atob(b64);
+      const a = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i);
+      return a.buffer;
+    }
+    return Buffer.from(b64, 'base64').buffer;
+  }
+
+  // performance.now() の時刻 → AudioContext の時刻（音が耳に届く時刻のつもり）
+  function perfToCtx(ctx, perfMs) {
+    if (ctx.getOutputTimestamp) {
+      const ts = ctx.getOutputTimestamp();
+      if (ts && ts.performanceTime > 0) return ts.contextTime + (perfMs - ts.performanceTime) / 1000;
+    }
+    const lat = ctx.outputLatency || ctx.baseLatency || 0;
+    return ctx.currentTime + (perfMs - performance.now()) / 1000 - lat;
+  }
+
+  class StepVoice {
+    constructor(ctx, opt) {
+      opt = opt || {};
+      this.ctx = ctx;
+      this.volume = opt.volume != null ? opt.volume : 1;
+      this.db = opt.db != null ? opt.db : 12;
+      this.master = ctx.createGain();
+      this.master.gain.value = 0.8;
+      // 加工で大きくなりすぎたときに割れないように
+      this.comp = ctx.createDynamicsCompressor ? ctx.createDynamicsCompressor() : null;
+      if (this.comp) { this.master.connect(this.comp); this.comp.connect(ctx.destination); } else this.master.connect(ctx.destination);
+      this.buffers = [];
+      this.source = 'synth';
+      for (let i = 0; i < 8; i++) this.buffers.push(synthStep(ctx, 1234 + i * 77));
+    }
+
+    // assets/steps/ の録音（build.py が埋め込んだもの）を読む。1つも読めなければ合成のまま
+    async load(sounds) {
+      if (!sounds || !sounds.length) return this.source;
+      const got = [];
+      for (const s of sounds) {
+        try { got.push(await this.ctx.decodeAudioData(dataUrlToArrayBuffer(s.url))); } catch (e) { /* 読めないファイルは飛ばす */ }
+      }
+      if (got.length) { this.buffers = got; this.source = 'recorded'; }
+      return this.source;
+    }
+
+    // ctxTime（AudioContext の時刻）に鳴らす。素材をランダムに選び、音量と高さを少しだけ揺らす
+    play(ctxTime, tone) {
+      const ctx = this.ctx;
+      const t = Math.max(ctxTime, ctx.currentTime);
+      const g = toneGains(tone, this.db);
+      const src = ctx.createBufferSource();
+      src.buffer = this.buffers[Math.floor(Math.random() * this.buffers.length)];
+      src.playbackRate.value = 1 + (Math.random() - 0.5) * 0.1; // 高さ ±5%
+      const lo = ctx.createBiquadFilter(), hi = ctx.createBiquadFilter(), gain = ctx.createGain();
+      lo.type = 'lowshelf'; lo.frequency.value = 250; lo.gain.value = g.low;
+      hi.type = 'highshelf'; hi.frequency.value = 2000; hi.gain.value = g.high;
+      gain.gain.value = this.volume * (1 + (Math.random() - 0.5) * 0.2); // 音量 ±10%
+      src.connect(lo); lo.connect(hi); hi.connect(gain); gain.connect(this.master);
+      src.start(t);
+      return t;
+    }
+  }
+
+  const StepSound = { StepScheduler, SCHED_DEFAULTS, toneGains, StepVoice, synthStep, perfToCtx };
+  if (typeof module !== 'undefined' && module.exports) module.exports = StepSound;
+  else root.StepSound = StepSound;
+})(this);
+
 // ===== modeA.js =====
 // modeA.js — 研究案A「気づかないうちに歩く速さが変わる音楽」の進行
 // 画面や音とは切り離してあり、Node でもテストできる（engine と gait を外から渡す）。
@@ -1461,6 +1673,142 @@
   const ModeCExport = { ModeC: ModeC, DEFAULTS: DEFAULTS, CONDS: CONDS, PeekDetector: PeekDetector };
   if (isNode) module.exports = ModeCExport;
   else root.ModeC = ModeCExport;
+})(this);
+
+// ===== modeD.js =====
+// modeD.js — 研究案D「足音を変えると階段はラクに感じるか」の進行
+// 画面や音とは切り離してあり、Node でもテストできる（gait と play を外から渡す）。
+(function (root) {
+  'use strict';
+  const isNode = typeof module !== 'undefined' && module.exports;
+  const SS = isNode ? require('./stepsound.js') : root.StepSound;
+  const median = isNode ? require('./gait.js').median : root.Gait.median;
+
+  const DEFAULTS = {
+    tone: 'normal',     // 足音の加工：normal／light／heavy
+    silent: false,      // ① 音なし（予約の計算と記録はするが、鳴らさない）
+    offsetMs: 0,        // ずらし量
+    latencyMs: 0,       // 出力の遅れ（実測）
+    stepLagMs: 0,       // 着地検出の遅れ
+    calibMs: 10000,     // 階段の下で足踏みして歩調を測る（音なし）
+    autoEndMs: 5000,    // 上っている途中、着地がこの時間なければ「上り終えた」とみなす
+    minClimbSteps: 10,  // 自動で終わるのは、これだけ上ったあとだけ
+  };
+
+  class ModeD {
+    constructor(cfg, deps) {
+      this.cfg = Object.assign({}, DEFAULTS, cfg || {});
+      this.gait = deps.gait;
+      this.play = deps.play || function () {};   // play(sound) … sound = {target, start, fallback}
+      this.cue = deps.cue || function () {};     // 上り始めの合図
+      this.onPhase = deps.onPhase || function () {};
+      this.sch = new SS.StepScheduler({ offsetMs: this.cfg.offsetMs, latencyMs: this.cfg.latencyMs, stepLagMs: this.cfg.stepLagMs });
+      this.phase = 'idle';
+      this.calibSteps = [];
+      this.events = [];
+    }
+
+    setPhase(p, now) {
+      this.phase = p;
+      this.phaseStart = now;
+      this.onPhase(p, now);
+    }
+
+    start(now) {
+      this.t0 = now;
+      this.startedAt = new Date().toISOString();
+      this.gait.reset();
+      this.setPhase('calib', now);
+    }
+
+    active() { return this.phase === 'calib' || this.phase === 'climb'; }
+
+    // 着地を検出したら呼ぶ（gait に入れたあと）
+    onStep(t, now) {
+      if (now == null) now = t;
+      if (this.phase === 'calib') { this.calibSteps.push(t); return; }
+      if (this.phase !== 'climb') return;
+      const r = this.sch.onStep(t, now, this.gait);
+      if (r.fallback && !this.cfg.silent) this.play(r.fallback);
+    }
+
+    // 20ms ごとくらいに呼ぶ
+    update(now) {
+      const c = this.cfg;
+      if (this.phase === 'calib') {
+        if (now - this.phaseStart >= c.calibMs) {
+          const iv = [];
+          for (let i = 1; i < this.calibSteps.length; i++) iv.push(this.calibSteps[i] - this.calibSteps[i - 1]);
+          const m = median(iv.filter((x) => x > 250 && x < 1500));
+          this.calibCadence = isFinite(m) ? 60000 / m : NaN;
+          this.events.push({ type: 'cue', t: now });
+          this.cue();
+          this.setPhase('climb', now);
+        }
+        return;
+      }
+      if (this.phase !== 'climb') return;
+      for (const s of this.sch.tick(now, this.gait)) if (!c.silent) this.play(s);
+      const steps = this.sch.steps;
+      if (steps.length >= c.minClimbSteps && now - steps[steps.length - 1].t >= c.autoEndMs) this.finish(now, 'auto');
+    }
+
+    // 上り終えた（ボタン・2回タップ・自動）
+    finish(now, by) {
+      if (!this.active()) return;
+      this.endT = now;
+      this.endBy = by || 'button';
+      this.events.push({ type: 'end', t: now, text: this.endBy });
+      this.setPhase('survey', now);
+    }
+
+    summary() {
+      const st = this.sch.steps;
+      const first = st.length ? st[0].real : NaN, last = st.length ? st[st.length - 1].real : NaN;
+      const iv = [];
+      for (let i = 1; i < st.length; i++) iv.push(st[i].real - st[i - 1].real);
+      const med = median(iv.filter((x) => x > 250 && x < 1500));
+      const pe = st.filter((s) => !s.fallback && isFinite(s.predErr)).map((s) => s.predErr);
+      const so = st.filter((s) => !s.fallback && s.sound).map((s) => s.sound.target - s.real);
+      const mean = (a) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : NaN);
+      const sd = (a) => { if (a.length < 2) return NaN; const m = mean(a); return Math.sqrt(a.reduce((x, y) => x + (y - m) * (y - m), 0) / (a.length - 1)); };
+      const c = this.cfg;
+      return {
+        startedAt: this.startedAt, tone: c.tone, silent: c.silent ? 1 : 0, offsetMs: c.offsetMs, latencyMs: c.latencyMs, stepLagMs: c.stepLagMs,
+        calibCadence: this.calibCadence,
+        climbSec: st.length >= 2 ? (last - first) / 1000 : NaN,
+        stepCount: st.length,
+        cadenceMean: isFinite(med) ? 60000 / med : NaN,
+        predErrMean: mean(pe), predErrAbsMean: mean(pe.map(Math.abs)), predErrSd: sd(pe),
+        soundOffsetMean: mean(so),
+        fallbackCount: st.filter((s) => s.fallback).length,
+        missedCount: this.sch.sounds.filter((s) => s.missed).length,
+        endBy: this.endBy || '',
+        durationSec: this.endT ? (this.endT - this.t0) / 1000 : '',
+      };
+    }
+
+    // 1歩ごとに1行（着地の時刻、鳴らした時刻、予測の外れ、歩調）＋ 合図・終わり・来なかった着地
+    logRows() {
+      const rows = [];
+      const t0 = this.t0;
+      for (const t of this.calibSteps) rows.push({ type: 'step', t: t - t0, phase: 'calib', detectT: t - t0 });
+      for (const s of this.sch.steps) {
+        rows.push({
+          type: 'step', t: s.real - t0, phase: 'climb', detectT: s.t - t0, soundT: s.sound ? s.sound.target - t0 : '',
+          soundOffsetMs: s.sound ? s.sound.target - s.real : '', predErrMs: s.predErr, cadence: s.cadence, fallback: s.fallback ? 1 : 0,
+        });
+      }
+      for (const s of this.sch.sounds) if (s.missed) rows.push({ type: 'missed', t: s.pred - t0, phase: 'climb', soundT: s.target - t0 });
+      for (const e of this.events) rows.push({ type: e.type, t: e.t - t0, phase: '', text: e.text || '' });
+      rows.sort((a, b) => a.t - b.t);
+      return rows;
+    }
+  }
+
+  const ModeDExport = { ModeD: ModeD, DEFAULTS: DEFAULTS };
+  if (isNode) module.exports = ModeDExport;
+  else root.ModeD = ModeDExport;
 })(this);
 
 // ===== sim.js =====
@@ -2041,6 +2389,218 @@
   };
 })(this);
 
+// ===== appD.js =====
+// appD.js — 研究案D「足音を変えると階段はラクに感じるか」の画面（進行そのものは modeD.js）
+(function (root) {
+  'use strict';
+  let UI = null;
+  const $ = (id) => document.getElementById(id);
+  let voice = null; // StepVoice（AudioContext ごとに1つ）
+
+  const CONDITIONS = [
+    { id: 'none', label: '① 音なし', tone: 'normal', silent: true, offset: 0 },
+    { id: 'normal', label: '② ふつう（0ms）', tone: 'normal', offset: 0 },
+    { id: 'light', label: '③ 軽い（0ms）', tone: 'light', offset: 0 },
+    { id: 'heavy', label: '④ 重い（0ms）', tone: 'heavy', offset: 0 },
+    { id: 'lightEarly', label: '⑤ 軽い＋早い', tone: 'light', offset: 'early' },
+    { id: 'normalLate', label: '（比較用）ふつう＋遅い（+100ms）', tone: 'normal', offset: 100 },
+  ];
+
+  const QUESTIONS = [
+    { id: 'borg', text: '1. いまのきつさ（ボルグの尺度）', values: [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20], left: '6：まったくきつくない', right: '20：もう限界' },
+    { id: 'weight', text: '2. いまの体の重さの感じ', slider: true, left: 'とても軽い', right: 'とても重い' },
+    { id: 'q3', text: '3. 足音が自分の足音に聞こえた', likert: true },
+    { id: 'q4', text: '4. 足音が自分の動きと合っていた', likert: true },
+    { id: 'q5', text: '5. 上るのが楽しかった', likert: true },
+    { id: 'q6', text: '6. もう1回上れそう', likert: true },
+    { id: 'q7', text: '7. ふだんも階段を使いたくなった', likert: true },
+  ];
+
+  const TRIAL_COLS = ['participant', 'trial', 'condId', 'condLabel', 'tone', 'silent', 'offsetMs', 'db', 'soundSource', 'startedAt',
+    'calibCadence', 'climbSec', 'stepCount', 'cadenceMean', 'predErrMean', 'predErrAbsMean', 'predErrSd', 'soundOffsetMean',
+    'fallbackCount', 'missedCount', 'endBy', 'durationSec',
+    'borg', 'weight', 'q3', 'q4', 'q5', 'q6', 'q7', 'latencyMs', 'stepLagMs', 'sim', 'fast'];
+  const LOG_COLS = ['type', 't', 'phase', 'detectT', 'soundT', 'soundOffsetMs', 'predErrMs', 'cadence', 'fallback', 'text'];
+
+  const PHASE_TEXT = { calib: 'その場で足踏み（歩調を測定中）', climb: '上っています', survey: '上り終えた' };
+
+  function getVoice(ctx) {
+    if (!voice || voice.ctx !== ctx) {
+      voice = new StepSound.StepVoice(ctx);
+      voice.loading = voice.load(root.WS_STEP_SOUNDS || []).then(soundInfo);
+    }
+    voice.db = +$('dDb').value || 0;
+    voice.volume = +$('dVol').value;
+    return voice;
+  }
+
+  function soundInfo() {
+    const n = (root.WS_STEP_SOUNDS || []).length;
+    $('dSoundInfo').textContent = voice && voice.source === 'recorded'
+      ? `録音した足音（assets/steps/ の ${voice.buffers.length} 個）`
+      : (n ? 'assets/steps/ の音を読めなかったので、合成した仮の足音' : '合成した仮の足音（assets/steps/ に WAV を置くとそちらを使う）');
+  }
+
+  // 上り始めの合図：ピッ・ピッ
+  function cue(ctx) {
+    const t = ctx.currentTime + 0.02;
+    [0, 0.25].forEach((d) => {
+      const o = ctx.createOscillator(), g = ctx.createGain();
+      o.type = 'sine'; o.frequency.value = 1000;
+      g.gain.setValueAtTime(0.4, t + d);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + d + 0.15);
+      o.connect(g); g.connect(ctx.destination);
+      o.start(t + d); o.stop(t + d + 0.16);
+    });
+  }
+
+  function tryTone(tone) {
+    const ctx = UI.ensureAudio();
+    const v = getVoice(ctx);
+    v.loading.then(() => { for (let i = 0; i < 4; i++) v.play(ctx.currentTime + 0.1 + i * 0.55, tone); });
+  }
+
+  async function start(o) {
+    const condDef = CONDITIONS.find((x) => x.id === $('cond').value);
+    const offsetMs = condDef.offset === 'early' ? (+$('dEarly').value || 0) : condDef.offset;
+    const cfg = {
+      tone: condDef.tone, silent: !!condDef.silent, offsetMs: offsetMs,
+      latencyMs: +$('outLag').value || 0, stepLagMs: +$('lag').value || 0,
+      calibMs: (+$('dCalibSec').value || 10) * 1000,
+    };
+    if (UI.FAST) Object.assign(cfg, { calibMs: 3000, autoEndMs: 2000 });
+    Object.assign(cfg, o.overrides || {});
+    const ctx = o.ctx;
+    const v = getVoice(ctx);
+    await v.loading;
+    const gait = new Gait.GaitDetector();
+    let walker = null, timer = null;
+    const run = {
+      gait: gait, logic: null,
+      t0: () => run.logic.t0,
+      active: () => !!run.logic && run.logic.active(),
+      update: (now) => run.logic.update(now),
+      step: (t) => { if (o.sim) gait.addStep(t); run.logic.onStep(t, performance.now()); },
+      finish: (by) => run.logic.finish(performance.now(), by),
+      onDoubleTap: () => { if (!run.active()) return false; run.finish('doubletap'); return true; },
+      onKey: (k) => { if (k === 'e' || k === 'E') { run.finish('key'); return true; } return false; },
+      stop: () => {
+        root.removeEventListener('devicemotion', onMotion);
+        if (walker) walker.stop();
+        if (timer) clearInterval(timer);
+        walker = null; timer = null;
+      },
+      render: (now) => render(run, now),
+      record: () => Object.assign({ condId: condDef.id, condLabel: condDef.label, db: v.db, soundSource: v.source === 'recorded' ? '録音' : '合成' }, run.logic.summary()),
+      logRows: () => run.logic.logRows(),
+    };
+    function onMotion(e) {
+      const a = e.accelerationIncludingGravity;
+      if (!a || a.x == null) return;
+      const now = performance.now();
+      const ev = gait.push(now, a.x, a.y, a.z);
+      if (ev) run.logic.onStep(ev.t, now);
+    }
+    run.logic = new ModeD.ModeD(cfg, {
+      gait: gait,
+      // 予約した音：鳴らし始める時刻（performance.now）を AudioContext の時刻に直して予約する
+      play: (s) => v.play(StepSound.perfToCtx(ctx, s.start), cfg.tone),
+      cue: () => cue(ctx),
+      onPhase: (p) => { if (p === 'survey') o.onEnd(); },
+    });
+    run.logic.start(performance.now());
+    // 予約は鳴らす少し前に行うので、画面の更新（100ms）より細かく回す
+    timer = setInterval(() => { if (run.active()) run.logic.update(performance.now()); }, 20);
+    if (o.sim) {
+      if ($('autoWalk').checked) {
+        let climbed = 0;
+        const total = +$('simSteps').value || 40;
+        walker = new Sim.SimWalker({
+          cadence: +$('simCad').value || 100, follow: 0,
+          onStep: (t) => {
+            if (run.logic.phase === 'climb' && ++climbed > total) { walker.stop(); return; } // 上り終えて止まる
+            run.step(t);
+          },
+        });
+        walker.start();
+      }
+    } else {
+      root.addEventListener('devicemotion', onMotion);
+    }
+    return run;
+  }
+
+  function render(run, now) {
+    const m = run.logic;
+    UI.phase(PHASE_TEXT[m.phase] || m.phase);
+    const st = m.sch.steps;
+    const pe = st.filter((s) => !s.fallback && isFinite(s.predErr)).slice(-8).map((s) => Math.abs(s.predErr));
+    UI.setStat('sEl', UI.fmtTime(now - m.t0));
+    const cad = run.gait.cadence(now);
+    UI.setStat('sCad', cad ? UI.f1(cad) : '—');
+    UI.setStat('sSteps', m.phase === 'calib' ? `（足踏み ${m.calibSteps.length}）` : st.length);
+    UI.setStat('sErr', pe.length ? Math.round(pe.reduce((a, b) => a + b, 0) / pe.length) + 'ms' : '—');
+    UI.setStat('sOffD', m.cfg.silent ? '（音なし）' : (m.cfg.offsetMs > 0 ? '+' : '') + m.cfg.offsetMs + 'ms');
+    UI.setStat('sFb', st.filter((s) => s.fallback).length);
+    drawTimeline(m, now);
+  }
+
+  // 直近4秒の着地（黒・長い線）と鳴らした足音（青・短い線）
+  function drawTimeline(m, now) {
+    const cv = $('tl');
+    const g = cv.getContext('2d');
+    const W = cv.width, H = cv.height, span = 4000;
+    const x = (t) => W - (now - t) / span * W;
+    g.clearRect(0, 0, W, H);
+    g.strokeStyle = '#eee'; g.lineWidth = 1;
+    for (let s = 0; s <= 4; s++) { const xx = W - s * W / 4; g.beginPath(); g.moveTo(xx, 0); g.lineTo(xx, H); g.stroke(); }
+    g.lineWidth = 3;
+    g.strokeStyle = '#1d1d1f';
+    for (const t of m.calibSteps.concat(m.sch.steps.map((s) => s.real))) {
+      if (now - t > span || t > now) continue;
+      g.beginPath(); g.moveTo(x(t), 10); g.lineTo(x(t), H - 10); g.stroke();
+    }
+    if (m.cfg.silent) return;
+    g.strokeStyle = '#2f6fd6';
+    for (const s of m.sch.sounds) {
+      if (s.missed || s.skipped || now - s.target > span || s.target > now) continue;
+      g.beginPath(); g.moveTo(x(s.target), H / 2 - 20); g.lineTo(x(s.target), H / 2 + 20); g.stroke();
+    }
+  }
+
+  function init(ui) {
+    UI = ui;
+    soundInfo();
+    $('dTryNormal').addEventListener('click', () => tryTone('normal'));
+    $('dTryLight').addEventListener('click', () => tryTone('light'));
+    $('dTryHeavy').addEventListener('click', () => tryTone('heavy'));
+    root.WSModes.D.onSetup = () => { $('runTimeline').classList.add('hidden'); if ($('simCad').value === '110') $('simCad').value = '100'; };
+  }
+
+  root.WSModes = root.WSModes || {};
+  root.WSModes.D = {
+    id: 'D', filePrefix: 'walkD',
+    sub: '研究案D：足音を変えると階段はラクに感じるか — 試行の設定',
+    startHint: 'スマホを腕バンドに入れ、有線イヤホンをつけてください。はじめると、まず階段の下でその場で足踏みします（音なし）。「ピッ・ピッ」の合図で上り始めてください。上り終えて立ち止まると自動で終わります（画面を2回タップでも終わります）。上りだけ、手すりを使ってよい、走らない。',
+    simHint: 'スペースキー＝着地、E＝上り終えた',
+    lockText: '合図で上り始めてください',
+    lockHint: '2回タップ：上り終えた',
+    finishText: '上り終えた（E）',
+    conditions: CONDITIONS, defaultCond: 'normal', questions: QUESTIONS, trialCols: TRIAL_COLS, logCols: LOG_COLS,
+    stats: [['sEl', '経過'], ['sCad', '歩調（歩/分）'], ['sSteps', '上った歩数'], ['sErr', '予測の外れ（直近）'], ['sOffD', 'ずらし量'], ['sFb', 'すぐ鳴らした回数']],
+    init: init, start: start,
+    onRunShown: () => $('runTimeline').classList.remove('hidden'),
+    doneStats: (rec, f) => [
+      ['上るのにかかった時間', f.f1(rec.climbSec) + ' 秒'],
+      ['平均の歩調', f.f1(rec.cadenceMean) + ' 歩/分'],
+      ['予測の外れ（平均）', f.f1(rec.predErrMean) + ' ms'],
+      ['予測の外れ（絶対値の平均）', f.f1(rec.predErrAbsMean) + ' ms'],
+      ['着地と足音の差（平均）', rec.silent ? '（音なし）' : f.f1(rec.soundOffsetMean) + ' ms'],
+      ['すぐ鳴らした回数', rec.fallbackCount],
+    ],
+  };
+})(this);
+
 // ===== app.js =====
 // app.js — 画面の共通部分（モードの切り替え、センサーの許可、ロック表示、アンケート、記録の書き出し）
 // 研究案ごとの画面は appA.js・appC.js・appD.js（window.WSModes に登録される）。
@@ -2206,6 +2766,8 @@
     $('lockHint').innerHTML = c.lockHint + '<br>長押し2秒：ロック解除';
     $('runStats').innerHTML = c.stats.map(([id, label]) => `<div class="stat"><small>${label}</small><b id="${id}">—</b></div>`).join('');
     show('run');
+    $('runTimeline').classList.add('hidden');
+    if (c.onRunShown) c.onRunShown();
     if (!S.sim && run.useLock !== false) showLock(true);
     S.tick = setInterval(() => { if (S.run) { S.run.update(performance.now()); render(); } }, 100);
     render();
