@@ -5,7 +5,7 @@
 from pathlib import Path
 
 ROOT = Path(__file__).parent
-ORDER = ["gait.js", "tempo.js", "beat.js", "log.js", "modeA.js", "sim.js", "app.js"]
+ORDER = ["gait.js", "tempo.js", "beat.js", "log.js", "latency.js", "modeA.js", "sim.js", "appA.js", "app.js"]
 
 
 def build() -> Path:

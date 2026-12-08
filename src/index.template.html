@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<title>歩くテンポ実験（研究案A）</title>
+<title>歩く × 音の実験（walk-sound）</title>
 <style>
   :root { --bg:#f6f5f2; --fg:#1d1d1f; --muted:#6b6b70; --line:#dcdad5; --accent:#2f6fd6; --accent2:#e8f0fd; --warn:#c2410c; }
   * { box-sizing: border-box; }
@@ -47,57 +47,112 @@
   #lock .bar { width: 60%; height: 4px; background: #222; margin-top: 18px; border-radius: 2px; overflow: hidden; }
   #lock .bar i { display:block; height: 100%; width: 0; background: #666; }
   code { font-size: 12px; background:#eee; padding: 1px 4px; border-radius: 4px; }
+
+  .modes { display:flex; flex-direction: column; gap: 6px; }
+  .modes button { text-align: left; padding: 10px 12px; font-size: 15px; }
+  .modes button.sel { background: var(--accent2); border-color: var(--accent); font-weight: 600; }
+  .modes button small { display:block; color: var(--muted); font-weight: 400; font-size: 12px; }
+  .info { background:#fff; border:1px solid var(--line); border-radius: 12px; padding: 14px; margin: 12px 0; text-align:center; }
+  .info b { display:block; font-size: 40px; font-variant-numeric: tabular-nums; }
+  .info .late { color: var(--warn); }
+  .info .early { color: #15803d; }
+  canvas.tl { width: 100%; height: 120px; background:#fff; border:1px solid var(--line); border-radius: 10px; display:block; margin-top: 8px; }
+  .legend { color: var(--muted); font-size: 12px; margin-top: 4px; }
+  .legend i { display:inline-block; width: 14px; height: 3px; vertical-align: middle; margin: 0 4px 0 8px; }
+  .q input[type=range] { width: 100%; }
+  #latPad { margin-top: 8px; height: 140px; border: 2px dashed var(--line); border-radius: 12px; display:flex; align-items:center; justify-content:center; color: var(--muted); font-size: 14px; user-select:none; -webkit-user-select:none; touch-action: none; }
+  #latPad.hit { background: var(--accent2); }
 </style>
 </head>
 <body>
 
 <section id="setup">
-  <h1>歩くテンポ実験（研究案A）</h1>
-  <p class="sub">気づかないうちに歩く速さが変わる音楽 — 試行の設定</p>
+  <h1 id="setupTitle">歩く × 音の実験</h1>
+  <p class="sub" id="setupSub"></p>
   <div id="fastBanner" class="fast hidden">テスト用の短縮モード（時間が約1/10）</div>
+
+  <div class="card">
+    <div class="sub" style="margin:0 0 6px">モード</div>
+    <div class="modes" id="modes">
+      <button data-mode="A">研究案A：気づかないテンポ誘導<small>音楽のテンポを少しずつ変えて、歩く速さが変わるかを見る</small></button>
+      <button data-mode="C">研究案C：電車に間に合わせる音楽<small>着きたい時刻に合わせて、音楽のテンポで歩く速さを誘導する</small></button>
+      <button data-mode="D">研究案D：足音で階段をラクにする<small>階段を上るとき、イヤホンから軽い／重い足音を鳴らす</small></button>
+    </div>
+  </div>
 
   <div class="card">
     <label class="row">参加者ID <input type="text" id="pid" value="P01" autocomplete="off"></label>
     <label class="row">試行番号 <b id="trialNo">1</b></label>
     <label class="row">条件 <select id="cond"></select></label>
-    <label class="row"><span>上限（%）<span class="hint">ランプで変える最大の幅</span></span><input type="number" id="max" value="10" min="1" max="30" step="1"></label>
+    <label class="row m-A"><span>上限（%）<span class="hint">ランプで変える最大の幅</span></span><input type="number" id="max" value="10" min="1" max="30" step="1"></label>
+    <label class="row m-C">時間の厳しさ <select id="cDifficulty">
+      <option value="easy">余裕（ふだんの速さで1分前に着く）</option>
+      <option value="just" selected>ちょうど（ふだんの速さでぴったり）</option>
+      <option value="tight">ややきつい（約10%速く歩く必要）</option>
+      <option value="clock">時刻を指定する</option>
+    </select></label>
+    <label class="row m-C" id="cClockRow"><span>着きたい時刻<span class="hint">電車の発車の2分前など</span></span><input type="time" id="cArrive"></label>
+    <label class="row m-C"><span>ふつうの歩く速さ（m/秒）<span class="hint">厳しさから着きたい時刻を決めるのに使う。仮の値</span></span><input type="number" id="cNatSpeed" value="1.3" step="0.05" min="0.5" max="2.5"></label>
+    <label class="row m-C">ルート <select id="cRoute"></select></label>
+    <label class="row m-C"><span>ルートを読み込む<span class="hint">GeoJSON の線（LineString）</span></span><input type="file" id="cRouteFile" accept=".geojson,.json,application/geo+json,application/json" style="max-width:55%"></label>
+    <label class="row m-D"><span>測定の足踏み（秒）<span class="hint">階段の下で、音なしで歩調を測る</span></span><input type="number" id="dCalibSec" value="10" min="3" max="60" step="1"></label>
   </div>
 
-  <div class="card">
+  <div class="card m-A m-C">
     <label class="row">音楽 <select id="pattern"></select></label>
     <label class="row">音量 <input type="range" id="vol" min="0" max="1" step="0.05" value="0.8"></label>
     <label class="row">キックの強さ <input type="range" id="kick" min="0" max="1.5" step="0.05" value="1"></label>
-    <label class="row"><span>着地検出の遅れ補正（ms）<span class="hint">実機で測った値。わからなければ 0</span></span><input type="number" id="lag" value="0" step="5"></label>
-    <label class="row"><span>出力の遅れ補正（ms）<span class="hint">イヤホンの遅れ。有線なら 0 でよい</span></span><input type="number" id="outLag" value="0" step="5"></label>
     <button id="preview" class="wide">音を試す（110 BPM で5秒）</button>
   </div>
 
+  <div class="card m-D">
+    <label class="row"><span>足音の素材<span class="hint" id="dSoundInfo"></span></span></label>
+    <label class="row"><span>加工の量（dB）<span class="hint">軽い：高い音を＋、低い音を−。重いはその逆</span></span><input type="number" id="dDb" value="12" min="0" max="24" step="1"></label>
+    <label class="row"><span>「早い」のずらし量（ms）<span class="hint">⑤ 軽い＋早い で使う</span></span><input type="number" id="dEarly" value="-60" step="10"></label>
+    <label class="row">足音の音量 <input type="range" id="dVol" min="0" max="1.5" step="0.05" value="1"></label>
+    <div class="btns" style="margin-top:8px">
+      <button id="dTryNormal">ふつう</button><button id="dTryLight">軽い</button><button id="dTryHeavy">重い</button>
+    </div>
+  </div>
+
   <div class="card">
-    <label class="row"><span>シミュレーター（PC 用）<span class="hint">スペースキー＝着地、N＝気づいた</span></span><input type="checkbox" id="simMode"></label>
+    <label class="row"><span>着地検出の遅れ補正（ms）<span class="hint">実機で測った値。わからなければ 0</span></span><input type="number" id="lag" value="0" step="5"></label>
+    <label class="row"><span>出力の遅れ補正（ms）<span class="hint">イヤホンの遅れ。有線なら 0 でよい</span></span><input type="number" id="outLag" value="0" step="5"></label>
+    <button id="latOpen" class="wide">出力の遅れを測る</button>
+    <div id="latBox" class="hidden">
+      <p class="sub" style="margin:8px 0 0">スマホを机に置き、下の枠を指でトンと叩く（または机を叩く）と、すぐにイヤホンから「カッ」と鳴ります。もう1台のスマホで「叩いた音」と「イヤホンの音」を一緒に録音し、波形で2つの音の時間の差を見て、上の「出力の遅れ補正」に入れてください。</p>
+      <div id="latPad">ここを叩く</div>
+      <p class="sub" id="latInfo"></p>
+    </div>
+  </div>
+
+  <div class="card">
+    <label class="row"><span>シミュレーター（PC 用）<span class="hint" id="simHint">スペースキー＝着地</span></span><input type="checkbox" id="simMode"></label>
     <div id="simOpts">
       <label class="row">自動で歩く <input type="checkbox" id="autoWalk" checked></label>
       <label class="row">にせ歩行者の歩調 <input type="number" id="simCad" value="110" step="1"></label>
-      <label class="row"><span>音楽へのつられやすさ<span class="hint">0＝まったくつられない、1＝よくつられる</span></span><input type="number" id="simFollow" value="0.6" step="0.1" min="0" max="1"></label>
+      <label class="row m-A m-C"><span>音楽へのつられやすさ<span class="hint">0＝まったくつられない、1＝よくつられる</span></span><input type="number" id="simFollow" value="0.6" step="0.1" min="0" max="1"></label>
+      <label class="row m-C"><span>にせ歩行者の歩幅（m）<span class="hint">にせ GPS はルートの上を「歩調×歩幅」の速さで進む</span></span><input type="number" id="simStride" value="0.7" step="0.05"></label>
+      <label class="row m-D"><span>にせ歩行者の歩数<span class="hint">この歩数で上り終える</span></span><input type="number" id="simSteps" value="40" step="1" min="5"></label>
     </div>
   </div>
 
   <div id="setupMsg" class="msg hidden"></div>
   <button id="start" class="primary">センサーを許可してはじめる</button>
-  <p class="sub" style="margin-top:12px">はじめると画面が黒い「ロック表示」になります。スマホを腕バンドかポケットに入れ、有線イヤホンで聞いてください。テンポが変わった気がしたら、イヤホンのボタン（再生／一時停止）を1回押すか、画面を2回タップします。</p>
+  <p class="sub" style="margin-top:12px" id="startHint"></p>
 </section>
 
 <section id="run" class="hidden">
   <h1>試行中</h1>
   <div class="big" id="runPhase">—</div>
-  <div class="grid">
-    <div class="stat"><small>経過</small><b id="sEl">0:00</b></div>
-    <div class="stat"><small>歩調（歩/分）</small><b id="sCad">—</b></div>
-    <div class="stat"><small>テンポ（BPM）</small><b id="sBpm">—</b></div>
-    <div class="stat"><small>基準からの変化</small><b id="sChg">—</b></div>
-    <div class="stat"><small>着地とビートのずれ</small><b id="sOff">—</b></div>
-    <div class="stat"><small>気づいた回数</small><b id="sNot">0</b></div>
+  <div id="runInfo" class="info hidden"></div>
+  <div class="grid" id="runStats"></div>
+  <div id="runTimeline" class="hidden">
+    <canvas class="tl" id="tl" width="600" height="120"></canvas>
+    <div class="legend"><i style="background:#1d1d1f"></i>着地<i style="background:#2f6fd6"></i>鳴らした足音（直近4秒）</div>
   </div>
-  <button id="noticeBtn" class="wide">テンポが変わった気がした（N）</button>
+  <button id="noticeBtn" class="wide m-A">テンポが変わった気がした（N）</button>
+  <button id="finishBtn" class="wide m-D">上り終えた（E）</button>
   <div class="btns" style="margin-top:8px">
     <button id="lockBtn">ロック表示にする</button>
     <button id="abortBtn">中止</button>
@@ -121,6 +176,7 @@
     <button id="expTrials">試行のまとめ CSV</button>
     <button id="expLogs">歩行ログ CSV</button>
   </div>
+  <p class="sub" style="margin-top:4px">いまのモードの記録だけを書き出します。</p>
   <button id="clearBtn" class="wide">記録を全部消す</button>
   <p class="sub" id="storeInfo"></p>
 </section>
@@ -128,7 +184,7 @@
 <div id="lock" class="hidden">
   <div class="lt" id="lockText">歩いてください</div>
   <div class="lh" id="lockTime">0:00</div>
-  <div class="lh" style="margin-top:24px">2回タップ：テンポが変わった気がした<br>長押し2秒：ロック解除</div>
+  <div class="lh" style="margin-top:24px" id="lockHint">2回タップ：テンポが変わった気がした<br>長押し2秒：ロック解除</div>
   <div class="bar"><i id="lockBar"></i></div>
 </div>
 
