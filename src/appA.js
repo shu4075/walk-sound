@@ -23,12 +23,37 @@
     { id: 'q3', text: '3. 音楽に歩かされている感じがした', likert: true },
     { id: 'q4', text: '4. 歩くのが気持ちよかった', likert: true },
     { id: 'q5', text: '5. 疲れた', likert: true },
+    { id: 'q6', text: '6. 歩く速さを決めていたのは自分だった', likert: true },
   ];
+  // 足音で誘導した試行だけに足す質問
+  const Q_STEPS = { id: 'q7', text: '7. 聞こえていた足音は、自分の足音だと感じた', likert: true };
 
-  const TRIAL_COLS = ['participant', 'trial', 'condId', 'condLabel', 'pattern', 'startedAt', 'kind', 'dir', 'rate', 'max', 'stepSize',
+  const CUES = { music: '音楽', steps: '自分の足音', both: '音楽＋足音' };
+  let voice = null;
+  async function getVoice(ctx) {
+    if (!voice || voice.ctx !== ctx) {
+      voice = new StepSound.StepVoice(ctx);
+      await voice.load(root.WS_STEP_SOUNDS || []);
+    }
+    return voice;
+  }
+
+  // 拍ごとに「足音」を鳴らすエンジン。テンポとビートの位置の決め方は BeatEngine と同じ（ModeA からは同じに見える）
+  function makeEngine(ctx, cue, opt, v) {
+    const e = new Beat.BeatEngine(ctx, opt);
+    if (cue === 'music') return e;
+    const music = e.scheduleSounds.bind(e);
+    e.scheduleSounds = function (t, idx, P) {
+      if (cue === 'both') music(t, idx, P);
+      v.play(t, 'normal');
+    };
+    return e;
+  }
+
+  const TRIAL_COLS = ['participant', 'trial', 'condId', 'condLabel', 'cue', 'pattern', 'startedAt', 'kind', 'dir', 'rate', 'max', 'stepSize',
     'calibCadence', 'baseBpm', 'holdTempo', 'holdCadence', 'tempoChangePct', 'cadenceChangePct', 'followRatio',
     'syncR', 'syncOffsetMs', 'holdR', 'holdOffsetMs', 'noticeCount', 'firstNoticeSec', 'firstNoticePhase', 'firstNoticePct',
-    'q1', 'q1dir', 'q2', 'q3', 'q4', 'q5', 'durationSec', 'stepLagMs', 'outLagMs', 'sim', 'fast'];
+    'q1', 'q1dir', 'q2', 'q3', 'q4', 'q5', 'q6', 'q7', 'soundSource', 'durationSec', 'stepLagMs', 'outLagMs', 'sim', 'fast'];
   const LOG_COLS = ['type', 't', 'phase', 'cadence', 'bpm', 'offsetMs', 'changePct', 'source'];
 
   const PHASE_TEXT = { calib: '無音で歩調を測定中', sync: '同期（歩調に合わせる）', ramp: 'ランプ（テンポを変えている）', hold: '維持', survey: 'アンケートへ' };
@@ -42,24 +67,29 @@
       Object.assign(cfg, { calibMs: 3000, syncMs: 6000, rampMaxMs: 18000, holdMs: 6000, baseWindowMs: 4000 });
       if (cond.kind === 'ramp') cond.rate *= 10;
     }
-    const o = overrides || {};
+    const o = Object.assign({}, overrides || {});
+    delete o.cue;
     Object.assign(cfg, o);
     if (o.cond) cfg.cond = Object.assign({}, cond, o.cond);
     return { cfg: cfg, condDef: c };
   }
 
   // 1試行の進み（app.js から呼ばれる）
-  function start(o) {
+  async function start(o) {
     const built = buildConfig(o.overrides);
+    const cue = (o.overrides && o.overrides.cue) || $('aCue').value;
     const gait = new Gait.GaitDetector();
-    const engine = new Beat.BeatEngine(o.ctx, {
+    const v = cue === 'music' ? null : await getVoice(o.ctx);
+    if (v) v.volume = +$('vol').value * 1.2;
+    const engine = makeEngine(o.ctx, cue, {
       pattern: +$('pattern').value, volume: +$('vol').value, kickLevel: +$('kick').value, extraLatencyMs: +$('outLag').value || 0,
-    });
-    const patternName = Beat.PATTERNS[+$('pattern').value].name;
+    }, v);
+    const patternName = cue === 'steps' ? '' : Beat.PATTERNS[+$('pattern').value].name;
     const outLagMs = +$('outLag').value || 0;
     let walker = null;
     const run = {
       gait: gait, engine: engine, logic: null,
+      questions: cue === 'music' ? QUESTIONS : QUESTIONS.concat([Q_STEPS]),
       t0: () => run.logic.t0,
       active: () => !!run.logic && ['calib', 'sync', 'ramp', 'hold'].includes(run.logic.phase),
       update: (now) => run.logic.update(now),
@@ -75,7 +105,10 @@
         engine.stop();
       },
       render: (now) => render(run, now),
-      record: () => Object.assign({ condId: built.condDef.id, condLabel: built.condDef.label, pattern: patternName, outLagMs: outLagMs }, run.logic.summary()),
+      record: () => Object.assign({
+        condId: built.condDef.id, condLabel: built.condDef.label, cue: CUES[cue], pattern: patternName, outLagMs: outLagMs,
+        soundSource: v ? (v.source === 'recorded' ? '録音' : '合成') : '',
+      }, run.logic.summary()),
       logRows: () => run.logic.logRows(),
     };
     function onMotion(e) {

@@ -84,6 +84,11 @@
     <label class="row">参加者ID <input type="text" id="pid" value="P01" autocomplete="off"></label>
     <label class="row">試行番号 <b id="trialNo">1</b></label>
     <label class="row">条件 <select id="cond"></select></label>
+    <label class="row m-A"><span>誘導の音<span class="hint">テンポの変え方は同じ。鳴らす音だけが違う</span></span><select id="aCue">
+      <option value="music">音楽</option>
+      <option value="steps">自分の足音</option>
+      <option value="both">音楽＋足音</option>
+    </select></label>
     <label class="row m-A"><span>上限（%）<span class="hint">ランプで変える最大の幅</span></span><input type="number" id="max" value="10" min="1" max="30" step="1"></label>
     <label class="row m-C">時間の厳しさ <select id="cDifficulty">
       <option value="easy">余裕（ふだんの速さで1分前に着く）</option>

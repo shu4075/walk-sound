@@ -24,8 +24,9 @@ def shot(page, name):
         page.screenshot(path=str(SHOTS / f"{name}.png"), full_page=True)
 
 
-def run_trial(page, cond_id, follow, cfg):
+def run_trial(page, cond_id, follow, cfg, cue="music"):
     page.select_option("#cond", cond_id)
+    page.select_option("#aCue", cue)
     page.fill("#simFollow", str(follow))
     page.evaluate("cfg => window.__ws.setConfig(cfg)", cfg)
     page.click("#start")
@@ -40,8 +41,13 @@ def run_trial(page, cond_id, follow, cfg):
     # アンケート：はい → 上がった、残りは 5,3,6,2
     page.click('.q[data-q="q1"] button[data-v="はい"]')
     page.click('.q[data-q="q1dir"] button[data-v="上がった"]')
-    for qid, v in [("q2", 5), ("q3", 3), ("q4", 6), ("q5", 2)]:
+    for qid, v in [("q2", 5), ("q3", 3), ("q4", 6), ("q5", 2), ("q6", 5)]:
         page.click(f'.q[data-q="{qid}"] button[data-v="{v}"]')
+    # q7（足音は自分の足音に聞こえたか）は、足音で誘導した試行だけ
+    has_q7 = page.locator('.q[data-q="q7"]').count() > 0
+    assert has_q7 == (cue != "music"), (cue, has_q7)
+    if has_q7:
+        page.click('.q[data-q="q7"] button[data-v="6"]')
     assert page.is_enabled("#submit")
     shot(page, "survey_filled")
     page.click("#submit")
@@ -81,21 +87,31 @@ def main():
         assert abs(rec2["followRatio"]) < 0.35, rec2["followRatio"]
         assert rec2["trial"] == 2
 
+        # 3) 自分の足音で誘導・よくつられる歩行者 → 音楽と同じように歩調がついてくる
+        page.click("#nextBtn")
+        rec3 = run_trial(page, "up2", 1.0, {**fast, "cond": {"rate": 60}}, cue="steps")
+        print("trial3", {k: rec3[k] for k in ["cue", "baseBpm", "tempoChangePct", "followRatio", "syncR", "q7", "soundSource"]})
+        assert rec3["cue"] == "自分の足音" and rec3["q7"] == 6 and rec3["pattern"] == ""
+        assert rec3["soundSource"] == "合成"
+        assert rec3["syncR"] > 0.8, rec3["syncR"]
+        assert rec3["followRatio"] > 0.4, rec3["followRatio"]
+        assert rec["cue"] == "音楽" and rec["q6"] == 5
+
         # CSV
         trials_csv = page.evaluate("window.__ws.trialCSV()")
         logs_csv = page.evaluate("window.__ws.logCSV()")
-        assert trials_csv.count("\n") == 3, trials_csv  # 見出し＋2行
+        assert trials_csv.count("\n") == 4, trials_csv  # 見出し＋3行
         assert "notice" in logs_csv and "step" in logs_csv and "beat" in logs_csv
         print("logs rows", logs_csv.count("\n") - 1)
 
         # ページを開き直しても記録が残っている
         page.reload()
-        assert page.evaluate("window.__ws.data().trials.length") == 2
-        assert page.inner_text("#trialNo") == "3"
+        assert page.evaluate("window.__ws.data().trials.length") == 3
+        assert page.inner_text("#trialNo") == "4"
         browser.close()
 
     assert not errors, errors
-    print("\nOK: 2試行を最後まで通せた")
+    print("\nOK: 研究案A の3試行（音楽2・足音1）を最後まで通せた")
 
 
 if __name__ == "__main__":

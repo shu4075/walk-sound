@@ -187,7 +187,7 @@
   function endRun() {
     stopRun();
     showLock(false);
-    buildSurvey(ctrl().questions);
+    buildSurvey(S.run.questions || ctrl().questions);
     show('survey');
   }
 
