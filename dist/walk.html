@@ -152,7 +152,7 @@
     <div class="legend"><i style="background:#1d1d1f"></i>着地<i style="background:#2f6fd6"></i>鳴らした足音（直近4秒）</div>
   </div>
   <button id="noticeBtn" class="wide m-A">テンポが変わった気がした（N）</button>
-  <button id="finishBtn" class="wide m-D">上り終えた（E）</button>
+  <button id="finishBtn" class="wide m-C m-D">上り終えた（E）</button>
   <div class="btns" style="margin-top:8px">
     <button id="lockBtn">ロック表示にする</button>
     <button id="abortBtn">中止</button>
@@ -189,6 +189,11 @@
 </div>
 
 <script>
+// ===== routes・assets（build.py が作る） =====
+(function (root) {
+  root.WS_ROUTES = [{"file": "sample.geojson", "geojson": "{\n  \"type\": \"FeatureCollection\",\n  \"features\": [\n    {\n      \"type\": \"Feature\",\n      \"properties\": {\n        \"name\": \"仮のルート（約500m）\",\n        \"note\": \"仮の折れ線。実在の道には沿っていない。実験コースが決まったら、同じ形の GeoJSON に差し替える（座標は [経度, 緯度] の順）。\"\n      },\n      \"geometry\": {\n        \"type\": \"LineString\",\n        \"coordinates\": [\n          [139.66580, 35.70580],\n          [139.66580, 35.70760],\n          [139.66746, 35.70760],\n          [139.66746, 35.70895]\n        ]\n      }\n    }\n  ]\n}\n"}];
+  root.WS_STEP_SOUNDS = [];
+})(this);
 // ===== gait.js =====
 // gait.js — 歩調の検出と次の着地の予測（研究案 A・C・D で共通）
 // ブラウザでは window.Gait、Node では module.exports で使える。
@@ -680,6 +685,296 @@
   else root.Latency = Latency;
 })(this);
 
+// ===== route.js =====
+// route.js — ルートの読み込み、現在地をルートに投影、ルートに沿った残りの距離（研究案C）
+// 画面に依存しないので Node でもテストできる。
+(function (root) {
+  'use strict';
+
+  const R_EARTH = 6371000; // m
+  const RAD = Math.PI / 180;
+
+  // GeoJSON（LineString、または LineString を含む Feature / FeatureCollection）から [[経度, 緯度], ...] を取り出す
+  function parseGeoJSON(g) {
+    if (typeof g === 'string') g = JSON.parse(g);
+    let name = '';
+    const pick = (geom) => {
+      if (!geom) return null;
+      if (geom.type === 'LineString') return geom.coordinates;
+      if (geom.type === 'MultiLineString') return [].concat(...geom.coordinates);
+      return null;
+    };
+    let coords = null;
+    if (g.type === 'FeatureCollection') {
+      for (const f of g.features || []) {
+        coords = pick(f.geometry);
+        if (coords) { name = (f.properties && f.properties.name) || ''; break; }
+      }
+      if (!name && g.name) name = g.name;
+    } else if (g.type === 'Feature') {
+      coords = pick(g.geometry);
+      name = (g.properties && g.properties.name) || '';
+    } else {
+      coords = pick(g);
+    }
+    if (!coords || coords.length < 2) throw new Error('ルートの線（LineString）が見つかりません');
+    return { name: name, coords: coords.map((c) => [+c[0], +c[1]]) };
+  }
+
+  class Route {
+    // geo：GeoJSON（オブジェクトか文字列）、または [[経度, 緯度], ...]
+    constructor(geo, name) {
+      const p = Array.isArray(geo) ? { name: name || '', coords: geo } : parseGeoJSON(geo);
+      this.name = name || p.name || '';
+      this.coords = p.coords;
+      this.lon0 = this.coords[0][0];
+      this.lat0 = this.coords[0][1];
+      this.kx = Math.cos(this.lat0 * RAD) * R_EARTH * RAD; // 経度1度あたりの m
+      this.ky = R_EARTH * RAD;                              // 緯度1度あたりの m
+      this.pts = this.coords.map((c) => this.toLocal(c[1], c[0]));
+      this.cum = [0];
+      for (let i = 1; i < this.pts.length; i++) {
+        const a = this.pts[i - 1], b = this.pts[i];
+        this.cum.push(this.cum[i - 1] + Math.hypot(b.x - a.x, b.y - a.y));
+      }
+      this.length = this.cum[this.cum.length - 1];
+    }
+
+    // 緯度・経度 → ルートの最初の点を原点にした平面の座標（m）。数km の範囲ならこれで十分
+    toLocal(lat, lon) { return { x: (lon - this.lon0) * this.kx, y: (lat - this.lat0) * this.ky }; }
+    toLatLon(x, y) { return { lat: this.lat0 + y / this.ky, lon: this.lon0 + x / this.kx }; }
+
+    // 各区間への投影。{ s: 最初からの道のり, d: ルートからの距離, seg }
+    candidates(x, y) {
+      const out = [];
+      for (let i = 1; i < this.pts.length; i++) {
+        const a = this.pts[i - 1], b = this.pts[i];
+        const vx = b.x - a.x, vy = b.y - a.y;
+        const L2 = vx * vx + vy * vy;
+        let u = L2 > 0 ? ((x - a.x) * vx + (y - a.y) * vy) / L2 : 0;
+        u = Math.max(0, Math.min(1, u));
+        const px = a.x + u * vx, py = a.y + u * vy;
+        out.push({ s: this.cum[i - 1] + u * Math.sqrt(L2), d: Math.hypot(x - px, y - py), seg: i - 1 });
+      }
+      return out;
+    }
+
+    // 点をルートに投影する。hintS（前回の道のり）を渡すと、折り返しのあるルートで前回に近いほうを選ぶ
+    project(x, y, hintS, tolM) {
+      const cs = this.candidates(x, y);
+      let best = cs[0];
+      for (const c of cs) if (c.d < best.d) best = c;
+      if (hintS == null || !isFinite(hintS)) return best;
+      // 一番近い区間から tolM 以内の区間の中で、前回の道のりに一番近いものを選ぶ
+      const tol = tolM != null ? tolM : 15;
+      let pick = best;
+      for (const c of cs) {
+        if (c.d <= best.d + tol && Math.abs(c.s - hintS) < Math.abs(pick.s - hintS)) pick = c;
+      }
+      return pick;
+    }
+
+    remaining(s) { return Math.max(0, this.length - s); }
+
+    // 道のり s の地点（緯度・経度）。シミュレーターのにせ GPS で使う
+    pointAt(s) {
+      s = Math.max(0, Math.min(this.length, s));
+      let i = 1;
+      while (i < this.cum.length - 1 && this.cum[i] < s) i++;
+      const a = this.pts[i - 1], b = this.pts[i];
+      const segL = this.cum[i] - this.cum[i - 1];
+      const u = segL > 0 ? (s - this.cum[i - 1]) / segL : 0;
+      return this.toLatLon(a.x + u * (b.x - a.x), a.y + u * (b.y - a.y));
+    }
+  }
+
+  // GPS の値を受け取り、なめらかにして残りの距離と速さを出す
+  class RouteTracker {
+    constructor(route, opt) {
+      opt = opt || {};
+      this.route = route;
+      this.maxAccuracy = opt.maxAccuracy != null ? opt.maxAccuracy : 30; // m：これより悪い値は使わない
+      this.smoothN = opt.smoothN != null ? opt.smoothN : 5;              // 直近何回分を平均するか
+      this.speedWindowMs = opt.speedWindowMs != null ? opt.speedWindowMs : 10000;
+      this.reset();
+    }
+
+    reset() {
+      this.buf = [];       // なめらかにする前の位置 {x, y}
+      this.hist = [];      // {t, s}
+      this.s = NaN;
+      this.off = NaN;
+      this.last = null;
+      this.rejected = 0;
+      this.firstFull = null; // なめらかにする分がそろった最初の {t, s}（最初の1分の平均の速さに使う）
+    }
+
+    // fix = { t（ms）, lat, lon, accuracy（m） }。使えない値なら null
+    push(fix) {
+      if (!fix || !isFinite(fix.lat) || !isFinite(fix.lon)) return null;
+      if (fix.accuracy != null && fix.accuracy > this.maxAccuracy) { this.rejected++; return null; }
+      const p = this.route.toLocal(fix.lat, fix.lon);
+      this.buf.push(p);
+      if (this.buf.length > this.smoothN) this.buf.shift();
+      let x = 0, y = 0;
+      for (const q of this.buf) { x += q.x; y += q.y; }
+      x /= this.buf.length; y /= this.buf.length;
+      const pr = this.route.project(x, y, isFinite(this.s) ? this.s : null);
+      this.s = pr.s;
+      this.off = pr.d;
+      // 速さは、なめらかにする分（smoothN 回）がそろってから測る。そろう前は平均が遅れて動き、速さが小さく出るため
+      if (this.buf.length >= this.smoothN) {
+        this.hist.push({ t: fix.t, s: pr.s });
+        if (!this.firstFull) this.firstFull = { t: fix.t, s: pr.s };
+      }
+      while (this.hist.length > 2 && fix.t - this.hist[1].t >= this.speedWindowMs) this.hist.shift();
+      this.last = { t: fix.t, s: pr.s, off: pr.d, remaining: this.route.remaining(pr.s), accuracy: fix.accuracy, lat: fix.lat, lon: fix.lon };
+      return this.last;
+    }
+
+    // since（ms）からいままでの平均の速さ（m/秒）。since を省くと、測り始めてからの平均
+    meanSpeed(since) {
+      if (!this.firstFull || !this.last) return NaN;
+      let a = this.firstFull;
+      if (since != null) for (const h of this.hist) if (h.t >= since) { a = h; break; }
+      const dt = (this.last.t - a.t) / 1000;
+      return dt > 0 ? Math.max(0, (this.last.s - a.s) / dt) : NaN;
+    }
+
+    remaining() { return isFinite(this.s) ? this.route.remaining(this.s) : NaN; }
+
+    // ルートに沿って進む速さ（m/秒）。直近 speedWindowMs の進み。分からなければ NaN
+    speed() {
+      if (this.hist.length < 2) return NaN;
+      const a = this.hist[0], b = this.hist[this.hist.length - 1];
+      const dt = (b.t - a.t) / 1000;
+      if (dt < 2) return NaN;
+      return Math.max(0, (b.s - a.s) / dt);
+    }
+  }
+
+  const RouteMath = { Route: Route, RouteTracker: RouteTracker, parseGeoJSON: parseGeoJSON };
+  if (typeof module !== 'undefined' && module.exports) module.exports = RouteMath;
+  else root.RouteMath = RouteMath;
+})(this);
+
+// ===== pace.js =====
+// pace.js — 必要な速さと目標の歩調、テンポの決め方（研究案C の企画書 4章）
+// 画面に依存しないので Node でもテストできる。
+(function (root) {
+  'use strict';
+
+  const DEFAULTS = {
+    marginSec: 30,      // 余裕（この秒数だけ早めに着くように誘導する）
+    updateMs: 10000,    // テンポを見直す間隔
+    maxStepPct: 2,      // 1回の見直しで変えてよい最大の幅（%）
+    minRatio: 0.9,      // テンポの範囲：自然な歩調の 0.9〜1.15 倍
+    maxRatio: 1.15,
+    warnAfterMs: 30000, // 上限に張りついたままこの時間たったら、遅れの予測を1回知らせる
+  };
+
+  function clamp(x, lo, hi) { return Math.max(lo, Math.min(hi, x)); }
+
+  // 必要な速さ（m/秒）= 残りの距離 ÷ (残り時間 − 余裕)。時間がもうないときは Infinity
+  function requiredSpeed(remainM, timeLeftSec, marginSec) {
+    const t = timeLeftSec - (marginSec || 0);
+    if (remainM <= 0) return 0;
+    if (t <= 0) return Infinity;
+    return remainM / t;
+  }
+
+  // 速さ（m/秒）と歩幅（m）→ 歩調（歩/分）
+  const cadenceFor = (speed, stride) => speed / stride * 60;
+  // 歩調（歩/分）と歩幅（m）→ 速さ（m/秒）
+  const speedFor = (cadence, stride) => cadence * stride / 60;
+
+  // このまま歩くと何秒早く着くか（プラス＝早い、マイナス＝遅い）
+  function slackSec(remainM, timeLeftSec, speed) {
+    if (remainM <= 0) return timeLeftSec;
+    if (!(speed > 0)) return -Infinity;
+    return timeLeftSec - remainM / speed;
+  }
+
+  // 歩幅の推定：最初の1分は平均（GPS の速さの合計 ÷ 歩調の合計）、そのあとは少しずつ更新
+  class StrideEstimator {
+    constructor(opt) {
+      opt = opt || {};
+      this.alpha = opt.alpha != null ? opt.alpha : 0.1;
+      this.min = opt.min != null ? opt.min : 0.3;
+      this.max = opt.max != null ? opt.max : 1.2;
+      this.sumV = 0; this.sumF = 0; this.n = 0;
+      this.value = NaN;
+      this.locked = false;
+    }
+
+    // speed（m/秒）と cadence（歩/分）の組を1つ入れる。歩いていないときは入れない
+    add(speed, cadence) {
+      if (!(speed > 0.2) || !(cadence > 40)) return;
+      const f = cadence / 60;
+      if (!this.locked) {
+        this.sumV += speed; this.sumF += f; this.n++;
+        this.value = clamp(this.sumV / this.sumF, this.min, this.max);
+      } else {
+        this.value = clamp(this.value + this.alpha * (speed / f - this.value), this.min, this.max);
+      }
+    }
+
+    // 最初の1分が終わったら呼ぶ（以後は少しずつ更新）。value を渡すと、その値から始める
+    lock(value) {
+      if (value != null && isFinite(value)) this.value = clamp(value, this.min, this.max);
+      this.locked = true;
+    }
+  }
+
+  // テンポを決める。update() は updateMs ごとに呼ぶ
+  class PaceController {
+    constructor(cfg, naturalCadence, startBpm) {
+      this.cfg = Object.assign({}, DEFAULTS, cfg || {});
+      this.natural = naturalCadence;
+      this.bpm = startBpm || naturalCadence;
+      this.lo = this.natural * this.cfg.minRatio;
+      this.hi = this.natural * this.cfg.maxRatio;
+      this.capSince = null;
+      this.warned = false;
+    }
+
+    // s = { remainM, timeLeftSec, stride, stopped }
+    // 返り値：{ bpm, target（目標の歩調、範囲の制限の前）, vreq, capped, warn（null か {delaySec}） }
+    update(now, s) {
+      const c = this.cfg;
+      const vreq = requiredSpeed(s.remainM, s.timeLeftSec, c.marginSec);
+      const target = cadenceFor(vreq, s.stride);
+      let warn = null;
+      if (s.stopped) {
+        // 止まっている間（信号待ちなど）はテンポを変えない。上限に張りついた時間は、歩き出してから数え直す
+        if (this.capSince !== null) this.capSince = now;
+        return { bpm: this.bpm, target: target, vreq: vreq, capped: false, warn: null, stopped: true };
+      }
+      const want = clamp(isFinite(target) ? target : this.hi, this.lo, this.hi);
+      const step = this.bpm * c.maxStepPct / 100;
+      this.bpm = clamp(want, this.bpm - step, this.bpm + step);
+      // 上限に張りついている：テンポが上限で、目標はもっと上
+      const capped = this.bpm >= this.hi - 1e-9 && !(target <= this.hi);
+      if (capped) {
+        if (this.capSince === null) this.capSince = now;
+        if (!this.warned && now - this.capSince >= c.warnAfterMs) {
+          this.warned = true;
+          // 上限のテンポ（＝歩調）で歩いたときの遅れ。余裕は入れない
+          const v = speedFor(this.hi, s.stride);
+          warn = { delaySec: Math.max(0, -slackSec(s.remainM, s.timeLeftSec, v)) };
+        }
+      } else {
+        this.capSince = null;
+      }
+      return { bpm: this.bpm, target: target, vreq: vreq, capped: capped, warn: warn, stopped: false };
+    }
+  }
+
+  const Pace = { DEFAULTS, requiredSpeed, cadenceFor, speedFor, slackSec, StrideEstimator, PaceController, clamp };
+  if (typeof module !== 'undefined' && module.exports) module.exports = Pace;
+  else root.Pace = Pace;
+})(this);
+
 // ===== modeA.js =====
 // modeA.js — 研究案A「気づかないうちに歩く速さが変わる音楽」の進行
 // 画面や音とは切り離してあり、Node でもテストできる（engine と gait を外から渡す）。
@@ -863,9 +1158,315 @@
   else root.ModeA = ModeAExport;
 })(this);
 
+// ===== modeC.js =====
+// modeC.js — 研究案C「電車に間に合わせる音楽」の進行
+// 画面や音とは切り離してあり、Node でもテストできる（gait・engine・tracker・speak を外から渡す）。
+(function (root) {
+  'use strict';
+  const isNode = typeof module !== 'undefined' && module.exports;
+  const T = isNode ? require('./tempo.js') : root.TempoMath;
+  const P = isNode ? require('./pace.js') : root.Pace;
+  const median = isNode ? require('./gait.js').median : root.Gait.median;
+
+  // 条件（企画書 5章）
+  const CONDS = {
+    none: { music: false, screen: false, halfVoice: false },       // ① 何もなし
+    screen: { music: false, screen: true, halfVoice: false },      // ② 画面で表示
+    music: { music: true, screen: false, halfVoice: false },       // ③ 音楽で誘導
+    musicVoice: { music: true, screen: false, halfVoice: true },   // ④ 音楽＋音声
+  };
+
+  const DEFAULTS = {
+    cond: 'music',
+    arriveInSec: 400,   // 出発から着きたい時刻までの秒数（画面で時間の厳しさか時刻から決める）
+    calibMs: 60000,     // 最初の1分：ふだんの速さで歩いて歩幅を推定する
+    logMs: 1000,        // 歩行中の記録の間隔
+    stopMs: 3000,       // 着地がこの時間ないと「停止中」
+    arriveM: 10,        // 残りの距離がこれ以下で到着
+    stepLagMs: 0,       // 着地検出の遅れ（研究案Aと同じ）
+    maxCorrMs: 20,      // 最初の1分、ビートを着地に寄せる最大量
+    // ↓ pace.js の設定（企画書 4章の初期値）
+    marginSec: 30, updateMs: 10000, maxStepPct: 2, minRatio: 0.9, maxRatio: 1.15, warnAfterMs: 30000,
+  };
+
+  // スマホをのぞいた推定：画面を見る角度（前後の傾き beta が 15〜75度、左右の傾き gamma が ±40度以内）が1秒以上続いたら1回
+  class PeekDetector {
+    constructor(opt) {
+      opt = opt || {};
+      this.minBeta = opt.minBeta != null ? opt.minBeta : 15;
+      this.maxBeta = opt.maxBeta != null ? opt.maxBeta : 75;
+      this.maxGamma = opt.maxGamma != null ? opt.maxGamma : 40;
+      this.minMs = opt.minMs != null ? opt.minMs : 1000;
+      this.since = null;
+      this.counted = false;
+    }
+
+    // 1サンプル入れる。のぞいたと数えた瞬間に { t: のぞき始めの時刻 } を返す
+    push(t, beta, gamma) {
+      const look = beta >= this.minBeta && beta <= this.maxBeta && Math.abs(gamma || 0) <= this.maxGamma;
+      if (!look) { this.since = null; this.counted = false; return null; }
+      if (this.since === null) this.since = t;
+      if (!this.counted && t - this.since >= this.minMs) { this.counted = true; return { t: this.since }; }
+      return null;
+    }
+  }
+
+  class ModeC {
+    constructor(cfg, deps) {
+      this.cfg = Object.assign({}, DEFAULTS, cfg || {});
+      this.cond = CONDS[this.cfg.cond] || CONDS.music;
+      this.gait = deps.gait;
+      this.engine = this.cond.music ? deps.engine : null;
+      this.tracker = deps.tracker;
+      this.route = deps.tracker.route;
+      this.speak = deps.speak || function () {};
+      this.chime = deps.chime || function () {};
+      this.onPhase = deps.onPhase || function () {};
+      this.phase = 'idle';
+      this.bpm = 0;
+      this.stride = new P.StrideEstimator();
+      this.pace = null;
+      this.steps = [];    // {t, phase, cadence, bpm}
+      this.secs = [];     // 1秒ごとの記録
+      this.events = [];   // のぞいた・知らせた・音声・到着
+      this.peeks = [];
+      this.calibCads = [];
+      this.guideCads = [];
+      this.stoppedMs = 0;
+      this.stopped = true;
+      this.last = null;   // 最後の見直しの結果
+      this.slack = NaN;   // このまま歩くと何秒早いか
+      this.halfDone = false;
+      this.warnCount = 0;
+      if (this.engine) {
+        const self = this;
+        this.engine.getNextBeat = function (last) { return self.nextBeat(last); };
+      }
+    }
+
+    setPhase(p, now) {
+      this.phase = p;
+      this.phaseStart = now;
+      this.onPhase(p, now);
+    }
+
+    start(now) {
+      this.t0 = now;
+      this.startedAt = new Date().toISOString();
+      this.deadline = now + this.cfg.arriveInSec * 1000;
+      this.nextLog = now;
+      this.lastUpd = now;
+      this.gait.reset();
+      this.setPhase('calib', now);
+    }
+
+    active() { return this.phase === 'calib' || this.phase === 'guide'; }
+
+    onStep(t) {
+      if (!this.active()) return;
+      const cad = this.gait.cadence(t);
+      this.lastStepT = t;
+      this.steps.push({ t: t, phase: this.phase, cadence: cad, bpm: this.bpm });
+      // 最初の1分は、研究案Aの同期と同じようにテンポを歩調に寄せる
+      if (this.phase === 'calib' && this.bpm > 0 && cad > 0) this.bpm += 0.3 * (cad - this.bpm);
+    }
+
+    onFix(fix) {
+      if (!this.active()) return null;
+      const r = this.tracker.push(fix);
+      if (r && this.sStart === undefined) this.sStart = r.s;
+      return r;
+    }
+
+    onPeek(t) {
+      if (!this.active()) return;
+      this.peeks.push(t);
+      this.events.push({ type: 'peek', t: t, phase: this.phase });
+    }
+
+    remaining() { return this.tracker.remaining(); }
+    timeLeftSec(now) { return (this.deadline - now) / 1000; }
+
+    // いまの速さ（m/秒）：GPS の進みが分かればそれ、なければ歩調×歩幅
+    speedNow(now) {
+      const v = this.tracker.speed();
+      if (isFinite(v)) return v;
+      const cad = this.gait.cadence(now);
+      return isFinite(this.stride.value) ? P.speedFor(cad, this.stride.value) : NaN;
+    }
+
+    say(now, kind, text) {
+      this.events.push({ type: kind, t: now, phase: this.phase, text: text });
+      this.speak(text);
+    }
+
+    // 100ms ごとくらいに呼ぶ
+    update(now) {
+      if (!this.active()) return;
+      const c = this.cfg;
+      const cad = this.gait.cadence(now);
+      const wasStopped = this.stopped;
+      this.stopped = !(cad > 0) || this.lastStepT === undefined || now - this.lastStepT > c.stopMs;
+      if (cad > 0) this.everWalked = true;
+      // 歩き出す前（歩調が出るまで）は停止の時間に数えない
+      if (this.everWalked && wasStopped && this.stopped && this.lastUpd !== undefined) this.stoppedMs += now - this.lastUpd;
+      this.lastUpd = now;
+
+      // 音楽：歩調が分かったら歩調ぴったりのテンポで始める
+      if (this.engine && !this.engine.running && !this.musicStarted && cad > 0) {
+        this.musicStarted = true;
+        this.bpm = cad;
+        const p = 60000 / cad;
+        let first = this.gait.predictNext(now) - c.stepLagMs;
+        while (first < now + 200) first += p;
+        this.engine.start(first);
+      }
+
+      const sec = now >= this.nextLog;
+      if (sec) {
+        this.nextLog += c.logMs;
+        if (this.nextLog <= now) this.nextLog = now + c.logMs;
+        if (!this.stopped) {
+          (this.phase === 'calib' ? this.calibCads : this.guideCads).push(cad);
+        }
+      }
+
+      if (this.phase === 'calib') {
+        // 歩幅 = 最初の1分の平均の速さ（GPS の進み）÷ 平均の歩調。GPS が3秒以上そろうまでは待つ
+        const ff = this.tracker.firstFull;
+        if (now - this.phaseStart >= c.calibMs && this.calibCads.length && ff && this.tracker.last && this.tracker.last.t - ff.t >= 3000) {
+          this.naturalCadence = median(this.calibCads);
+          const meanCad = this.calibCads.reduce((x, y) => x + y, 0) / this.calibCads.length;
+          this.stride.lock(this.tracker.meanSpeed() / (meanCad / 60));
+          this.strideCalib = this.stride.value;
+          this.pace = new P.PaceController(c, this.naturalCadence, this.bpm > 0 ? this.bpm : this.naturalCadence);
+          if (!(this.bpm > 0)) this.bpm = this.naturalCadence;
+          this.nextUpd = now;
+          this.setPhase('guide', now);
+        }
+      }
+
+      if (this.phase === 'guide' && now >= this.nextUpd) {
+        this.nextUpd += c.updateMs;
+        if (this.nextUpd <= now) this.nextUpd = now + c.updateMs;
+        if (!this.stopped) this.stride.add(this.tracker.speed(), cad);
+        const remainM = this.remaining();
+        const tl = this.timeLeftSec(now);
+        if (isFinite(remainM)) {
+          const r = this.pace.update(now, { remainM: remainM, timeLeftSec: tl, stride: this.stride.value, stopped: this.stopped });
+          this.last = r;
+          this.bpm = r.bpm;
+          this.slack = P.slackSec(remainM, tl, this.speedNow(now));
+          if (r.warn) {
+            this.warnCount++;
+            this.warnDelaySec = r.warn.delaySec;
+            const min = Math.max(1, Math.round(r.warn.delaySec / 60));
+            // 遅れの知らせは、音楽で誘導する条件（③④）だけ音声で言う
+            if (this.cond.music) this.say(now, 'warn', `このままだと、約${min}分遅れます`);
+            else this.events.push({ type: 'warn', t: now, phase: this.phase, text: '（音声なし）' });
+          }
+          if (this.cond.halfVoice && !this.halfDone && remainM <= this.route.length / 2) {
+            this.halfDone = true;
+            const s = Math.round(Math.abs(this.slack));
+            this.say(now, 'voice', this.slack >= 0 ? `このペースなら、${s}秒前に着きます` : `このペースだと、${s}秒遅れそうです`);
+          }
+        }
+      }
+
+      if (sec) this.secs.push(this.secRow(now, cad));
+
+      const rem = this.remaining();
+      if (isFinite(rem) && rem <= c.arriveM) this.arrive(now, 'gps');
+    }
+
+    secRow(now, cad) {
+      const f = this.tracker.last || {};
+      return {
+        type: 'sec', t: now - this.t0, phase: this.phase, lat: f.lat, lon: f.lon, acc: f.accuracy,
+        remainM: this.remaining(), timeLeftSec: this.timeLeftSec(now), vreq: this.last ? this.last.vreq : '',
+        speed: this.tracker.speed(), cadence: cad, bpm: this.cond.music ? this.bpm : '', target: this.last ? this.last.target : '',
+        stride: this.stride.value, stopped: this.stopped ? 1 : 0, slackSec: this.slack,
+      };
+    }
+
+    // 到着（GPS で残りが arriveM 以下、または実験者がボタンで）
+    arrive(now, by) {
+      if (!this.active()) return;
+      this.arrivedAt = now;
+      this.arrivedBy = by || 'gps';
+      // GPS で到着とみなしたときは、まだ少し（最大 arriveM）残っている。その残りを今の速さで歩いたとした到着の時刻も残す
+      const rem = this.remaining(), v = this.speedNow(now);
+      this.arriveRemainM = isFinite(rem) ? rem : '';
+      this.arrivedAdj = this.arrivedBy === 'gps' && isFinite(rem) && v > 0.2 ? now + rem / v * 1000 : now;
+      this.endT = now;
+      this.events.push({ type: 'arrive', t: now, phase: this.phase, text: this.arrivedBy });
+      if (this.engine) this.engine.stop();
+      this.chime();
+      this.setPhase('survey', now);
+    }
+
+    nextBeat(last) {
+      if (this.phase === 'calib') {
+        const p = this.gait.period();
+        if (isFinite(p) && this.gait.lastStep !== null) {
+          return T.nextBeat(last, this.bpm, {
+            stepPhase: { t0: this.gait.lastStep, period: p, lag: this.cfg.stepLagMs },
+            maxCorr: this.cfg.maxCorrMs,
+          });
+        }
+      }
+      return T.nextBeat(last, this.bpm || 100);
+    }
+
+    summary() {
+      const c = this.cfg;
+      const dur = this.endT ? (this.endT - this.t0) / 1000 : NaN;
+      const sEnd = this.tracker.s;
+      const moved = isFinite(sEnd) && this.sStart !== undefined ? sEnd - this.sStart : NaN;
+      const sd = (a) => {
+        if (a.length < 2) return NaN;
+        const m = a.reduce((x, y) => x + y, 0) / a.length;
+        return Math.sqrt(a.reduce((x, y) => x + (y - m) * (y - m), 0) / (a.length - 1));
+      };
+      const bpms = this.secs.filter((r) => r.phase === 'guide' && r.bpm !== '').map((r) => r.bpm);
+      const err = this.arrivedAt ? (this.arrivedAt - this.deadline) / 1000 : NaN;
+      return {
+        startedAt: this.startedAt,
+        routeName: this.route.name, routeM: this.route.length,
+        arriveInSec: c.arriveInSec, marginSec: c.marginSec,
+        arrivalErrSec: err, arrivalErrAdjSec: this.arrivedAt ? (this.arrivedAdj - this.deadline) / 1000 : NaN, arriveRemainM: this.arriveRemainM,
+        onTime: isFinite(err) ? (err <= 0 ? 1 : 0) : '', arrivedBy: this.arrivedBy || '',
+        durationSec: dur,
+        avgSpeed: isFinite(moved) && dur > 0 ? moved / dur : NaN,
+        naturalCadence: this.naturalCadence, strideCalibM: this.strideCalib, strideEndM: this.stride.value,
+        cadenceMean: this.guideCads.length ? this.guideCads.reduce((x, y) => x + y, 0) / this.guideCads.length : NaN,
+        cadenceSd: sd(this.guideCads),
+        bpmMin: bpms.length ? Math.min.apply(null, bpms) : '', bpmMax: bpms.length ? Math.max.apply(null, bpms) : '',
+        peekCount: this.peeks.length, warnCount: this.warnCount, warnDelaySec: this.warnDelaySec != null ? this.warnDelaySec : '',
+        stoppedSec: this.stoppedMs / 1000,
+        stepLagMs: c.stepLagMs,
+      };
+    }
+
+    // 歩行ログ（1秒ごと・1歩ごと・出来事ごとに1行）
+    logRows() {
+      const rows = this.secs.slice();
+      for (const s of this.steps) rows.push({ type: 'step', t: s.t - this.t0, phase: s.phase, cadence: s.cadence, bpm: this.cond.music ? s.bpm : '' });
+      for (const e of this.events) rows.push({ type: e.type, t: e.t - this.t0, phase: e.phase, text: e.text || '' });
+      rows.sort((a, b) => a.t - b.t);
+      return rows;
+    }
+  }
+
+  const ModeCExport = { ModeC: ModeC, DEFAULTS: DEFAULTS, CONDS: CONDS, PeekDetector: PeekDetector };
+  if (isNode) module.exports = ModeCExport;
+  else root.ModeC = ModeCExport;
+})(this);
+
 // ===== sim.js =====
 // sim.js — PC 用シミュレーター：自動で歩く「にせの歩行者」
 // 自然な歩調から始め、音楽のテンポと拍に follow の強さでついていく（0 ならまったくついていかない）。
+// 研究案C 用に、ルートの上を「歩調 × 歩幅」の速さで進む「にせ GPS」（SimGPS）もある。
 (function (root) {
   'use strict';
 
@@ -890,10 +1491,20 @@
       clearTimeout(this.timer);
     }
 
+    // ms のあいだ立ち止まる（信号待ちのまね）
+    pause(ms) {
+      this.pauseUntil = performance.now() + ms;
+    }
+
+    // いま歩いているか
+    walking() { return this.running && !(this.pauseUntil > performance.now()); }
+
     loop() {
       if (!this.running) return;
       const now = performance.now();
-      if (now >= this.next) {
+      if (this.pauseUntil > now) {
+        this.next = this.pauseUntil + 60000 / this.cad;
+      } else if (now >= this.next) {
         const t = this.next;
         this.onStep(t);
         const mus = this.getMusic && this.getMusic();
@@ -911,7 +1522,41 @@
     }
   }
 
-  const Sim = { SimWalker: SimWalker };
+  // にせ GPS：ルートの上を getSpeed()（m/秒）で進み、intervalMs ごとに位置を返す。noiseM（m）くらい揺らす
+  class SimGPS {
+    constructor(opt) {
+      this.route = opt.route;
+      this.getSpeed = opt.getSpeed;
+      this.onFix = opt.onFix;
+      this.noiseM = opt.noiseM != null ? opt.noiseM : 3;
+      this.accuracy = opt.accuracy != null ? opt.accuracy : 5;
+      this.intervalMs = opt.intervalMs || 1000;
+      this.s = opt.startS || 0;
+    }
+
+    start() {
+      this.last = performance.now();
+      this.emit(this.last);
+      this.timer = setInterval(() => {
+        const now = performance.now();
+        this.s = Math.min(this.route.length + 20, this.s + Math.max(0, this.getSpeed()) * (now - this.last) / 1000);
+        this.last = now;
+        this.emit(now);
+      }, this.intervalMs);
+    }
+
+    stop() { clearInterval(this.timer); }
+
+    emit(now) {
+      const q = this.route.pointAt(this.s);
+      const p = this.route.toLocal(q.lat, q.lon);
+      const n = () => (Math.random() - 0.5) * 2 * this.noiseM;
+      const r = this.route.toLatLon(p.x + n(), p.y + n());
+      this.onFix({ t: now, lat: r.lat, lon: r.lon, accuracy: this.accuracy });
+    }
+  }
+
+  const Sim = { SimWalker: SimWalker, SimGPS: SimGPS };
   if (typeof module !== 'undefined' && module.exports) module.exports = Sim;
   else root.Sim = Sim;
 })(this);
@@ -1076,6 +1721,326 @@
   };
 })(this);
 
+// ===== appC.js =====
+// appC.js — 研究案C「電車に間に合わせる音楽」の画面（進行そのものは modeC.js）
+(function (root) {
+  'use strict';
+  let UI = null;
+  const $ = (id) => document.getElementById(id);
+  const ROUTES_KEY = 'walksound.routes'; // 画面で読み込んだルート（{ 名前: GeoJSON の文字列 }）
+
+  const CONDITIONS = [
+    { id: 'none', label: '① 何もなし（時計だけ）' },
+    { id: 'screen', label: '② 画面で表示（残り時間・早い／遅い）' },
+    { id: 'music', label: '③ 音楽で誘導' },
+    { id: 'musicVoice', label: '④ 音楽＋音声（半分の地点で1回）' },
+  ];
+  const DIFFICULTY = { easy: '余裕', just: 'ちょうど', tight: 'ややきつい', clock: '時刻を指定' };
+
+  const QUESTIONS = [
+    { id: 'q1', text: '1. 焦った', likert: true },
+    { id: 'q2', text: '2. ストレスを感じた', likert: true },
+    { id: 'q3', text: '3. 間に合うか不安だった', likert: true },
+    { id: 'q4', text: '4. 自分のペースで歩けた', likert: true },
+    { id: 'q5', text: '5. 何かに急かされている感じがした', likert: true },
+    { id: 'q6', text: '6. 歩くのが気持ちよかった', likert: true },
+    { id: 'q7', text: '7. この方法をふだんも使いたい', likert: true },
+  ];
+
+  const TRIAL_COLS = ['participant', 'trial', 'condId', 'condLabel', 'difficulty', 'routeName', 'routeM', 'startedAt',
+    'arriveInSec', 'marginSec', 'arrivalErrSec', 'arrivalErrAdjSec', 'arriveRemainM', 'onTime', 'arrivedBy', 'durationSec', 'avgSpeed',
+    'naturalCadence', 'strideCalibM', 'strideEndM', 'cadenceMean', 'cadenceSd', 'bpmMin', 'bpmMax',
+    'peekCount', 'warnCount', 'warnDelaySec', 'stoppedSec', 'pattern',
+    'q1', 'q2', 'q3', 'q4', 'q5', 'q6', 'q7', 'stepLagMs', 'outLagMs', 'sim', 'fast'];
+  const LOG_COLS = ['type', 't', 'phase', 'lat', 'lon', 'acc', 'remainM', 'timeLeftSec', 'vreq', 'speed', 'cadence', 'bpm', 'target',
+    'stride', 'stopped', 'slackSec', 'text'];
+
+  const PHASE_TEXT = { calib: '最初の1分（ふだんの速さで）', guide: '誘導中', survey: '到着' };
+
+  // ---------- ルート ----------
+  function userRoutes() {
+    try { return JSON.parse(root.localStorage.getItem(ROUTES_KEY) || '{}'); } catch (e) { return {}; }
+  }
+
+  function allRoutes() {
+    const out = [];
+    for (const r of root.WS_ROUTES || []) out.push({ key: 'builtin:' + r.file, geojson: r.geojson, file: r.file });
+    const u = userRoutes();
+    for (const k of Object.keys(u)) out.push({ key: 'user:' + k, geojson: u[k], file: k });
+    return out.map((r) => {
+      try { const route = new RouteMath.Route(r.geojson); return Object.assign(r, { route: route, label: (route.name || r.file) + `（${Math.round(route.length)}m）` }); } catch (e) { return null; }
+    }).filter(Boolean);
+  }
+
+  function fillRoutes(selectKey) {
+    const sel = $('cRoute');
+    const keep = selectKey || sel.value;
+    sel.innerHTML = '';
+    for (const r of allRoutes()) sel.add(new Option(r.label, r.key));
+    if (keep && [...sel.options].some((o) => o.value === keep)) sel.value = keep;
+    prefillClock();
+  }
+
+  function selectedRoute() {
+    const r = allRoutes().find((x) => x.key === $('cRoute').value);
+    return r ? r.route : null;
+  }
+
+  function onRouteFile() {
+    const f = $('cRouteFile').files[0];
+    if (!f) return;
+    const rd = new FileReader();
+    rd.onload = () => {
+      try {
+        const route = new RouteMath.Route(String(rd.result));
+        const u = userRoutes();
+        u[f.name] = String(rd.result);
+        root.localStorage.setItem(ROUTES_KEY, JSON.stringify(u));
+        fillRoutes('user:' + f.name);
+        $('setupMsg').classList.add('hidden');
+        if (route.length < 50) throw new Error('ルートが短すぎます（' + Math.round(route.length) + 'm）');
+      } catch (e) {
+        $('setupMsg').textContent = 'ルートを読み込めませんでした：' + e.message;
+        $('setupMsg').classList.remove('hidden');
+      }
+    };
+    rd.readAsText(f);
+  }
+
+  // ふつうの速さで歩いたときにかかる時間（秒）
+  function travelSec(route) {
+    const v = +$('cNatSpeed').value || 1.3;
+    return route.length / v;
+  }
+
+  // 「時刻を指定」の初期値：いまから、ふつうの速さでかかる時間＋1分を切り上げた時刻
+  function prefillClock() {
+    const r = selectedRoute();
+    if (!r || $('cArrive').dataset.touched) return;
+    const d = new Date(Date.now() + (travelSec(r) + 60) * 1000);
+    d.setSeconds(0); d.setMinutes(d.getMinutes() + 1);
+    $('cArrive').value = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+  }
+
+  // 出発から着きたい時刻までの秒数（企画書 5章の「時間の厳しさ」）
+  function arriveInSec(route) {
+    const diff = $('cDifficulty').value;
+    const t = travelSec(route);
+    if (diff === 'easy') return t + 60;       // ふつうの速さで1分前に着く
+    if (diff === 'just') return t;            // ふつうの速さでぴったり
+    if (diff === 'tight') return t / 1.1;     // ふだんより約10%速く歩く必要
+    const m = /^(\d{1,2}):(\d{2})/.exec($('cArrive').value || '');
+    if (!m) throw new Error('着きたい時刻を入れてください');
+    const d = new Date();
+    d.setHours(+m[1], +m[2], 0, 0);
+    if (d.getTime() < Date.now() - 3600000) d.setDate(d.getDate() + 1);
+    const sec = (d.getTime() - Date.now()) / 1000;
+    if (sec <= 0) throw new Error('着きたい時刻が過ぎています');
+    return sec;
+  }
+
+  // ---------- 音 ----------
+  function speak(text) {
+    try {
+      if (!root.speechSynthesis) return;
+      const u = new SpeechSynthesisUtterance(text);
+      u.lang = 'ja-JP';
+      root.speechSynthesis.speak(u);
+    } catch (e) { /* 音声が使えなくても進行は止めない */ }
+  }
+
+  function chime(ctx) {
+    const t = ctx.currentTime + 0.02;
+    [[880, 0], [1318.5, 0.22]].forEach(([f, d]) => {
+      const o = ctx.createOscillator(), g = ctx.createGain();
+      o.type = 'sine'; o.frequency.value = f;
+      g.gain.setValueAtTime(0.0001, t + d);
+      g.gain.exponentialRampToValueAtTime(0.5, t + d + 0.01);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + d + 0.8);
+      o.connect(g); g.connect(ctx.destination);
+      o.start(t + d); o.stop(t + d + 0.85);
+    });
+  }
+
+  function firstPosition() {
+    return new Promise((resolve, reject) => {
+      if (!navigator.geolocation) { reject(new Error('この端末では位置情報が使えません。シミュレーターにしてください。')); return; }
+      navigator.geolocation.getCurrentPosition(resolve, (e) => {
+        reject(new Error(e.code === 1 ? '位置情報の使用が許可されませんでした。設定 → プライバシー → 位置情報サービス → Safari を確認してください。' : '位置情報が取れませんでした：' + e.message));
+      }, { enableHighAccuracy: true, timeout: 20000, maximumAge: 0 });
+    });
+  }
+
+  // ---------- 1試行 ----------
+  async function start(o) {
+    const ov = Object.assign({}, o.overrides || {});
+    let route = selectedRoute();
+    if (ov.route) { route = new RouteMath.Route(ov.route); delete ov.route; }
+    if (!route) throw new Error('ルートを選んでください');
+    const condDef = CONDITIONS.find((x) => x.id === $('cond').value);
+    const difficulty = $('cDifficulty').value;
+    const cfg = { cond: condDef.id, arriveInSec: arriveInSec(route), stepLagMs: +$('lag').value || 0 };
+    if (UI.FAST) Object.assign(cfg, { calibMs: 15000, updateMs: 1000, warnAfterMs: 3000, marginSec: 3 });
+    Object.assign(cfg, ov);
+    if (!o.sim) await firstPosition();
+
+    const music = ModeC.CONDS[cfg.cond].music;
+    const gait = new Gait.GaitDetector();
+    const engine = music ? new Beat.BeatEngine(o.ctx, {
+      pattern: +$('pattern').value, volume: +$('vol').value, kickLevel: +$('kick').value, extraLatencyMs: +$('outLag').value || 0,
+    }) : null;
+    const tracker = new RouteMath.RouteTracker(route);
+    const peekDet = new ModeC.PeekDetector();
+    let walker = null, gps = null, watchId = null;
+    speak(' '); // iPhone では、ボタンを押した直後に一度話させておかないと、あとで話せない
+
+    const run = {
+      gait: gait, engine: engine, logic: null, useLock: cfg.cond !== 'screen',
+      t0: () => run.logic.t0,
+      active: () => !!run.logic && run.logic.active(),
+      update: (now) => run.logic.update(now),
+      step: (t) => { if (o.sim) gait.addStep(t); run.logic.onStep(t); },
+      finish: (by) => { run.logic.arrive(performance.now(), by); },
+      onKey: (k) => {
+        if (k === 'e' || k === 'E') { run.finish('key'); return true; }
+        if ((k === 's' || k === 'S') && walker) { walker.pause(8000); return true; } // 信号待ちのまね
+        if (k === 'p' || k === 'P') { // スマホをのぞいたまね（1.5秒）
+          const t = performance.now();
+          peekDet.push(t, 45, 0);
+          setTimeout(() => { const r = peekDet.push(performance.now(), 45, 0); if (r) run.logic.onPeek(r.t); }, 1100);
+          setTimeout(() => peekDet.push(performance.now(), 90, 0), 1500);
+          return true;
+        }
+        return false;
+      },
+      stop: () => {
+        root.removeEventListener('devicemotion', onMotion);
+        root.removeEventListener('deviceorientation', onOrient);
+        if (watchId !== null) navigator.geolocation.clearWatch(watchId);
+        if (walker) walker.stop();
+        if (gps) gps.stop();
+        walker = null; gps = null; watchId = null;
+        if (engine) engine.stop();
+      },
+      render: (now) => render(run, now),
+      record: () => Object.assign({
+        condId: condDef.id, condLabel: condDef.label, difficulty: DIFFICULTY[difficulty],
+        pattern: music ? Beat.PATTERNS[+$('pattern').value].name : '', outLagMs: +$('outLag').value || 0,
+      }, run.logic.summary()),
+      logRows: () => run.logic.logRows(),
+    };
+    function onMotion(e) {
+      const a = e.accelerationIncludingGravity;
+      if (!a || a.x == null) return;
+      const ev = gait.push(performance.now(), a.x, a.y, a.z);
+      if (ev) run.logic.onStep(ev.t);
+    }
+    function onOrient(e) {
+      if (e.beta == null) return;
+      const r = peekDet.push(performance.now(), e.beta, e.gamma);
+      if (r) run.logic.onPeek(r.t);
+    }
+
+    run.logic = new ModeC.ModeC(cfg, {
+      gait: gait, engine: engine, tracker: tracker, speak: speak, chime: () => chime(o.ctx),
+      onPhase: (p) => { if (p === 'survey') o.onEnd(); },
+    });
+    run.logic.start(performance.now());
+
+    if (o.sim) {
+      const stride = +$('simStride').value || 0.7;
+      if ($('autoWalk').checked) {
+        walker = new Sim.SimWalker({
+          cadence: +$('simCad').value || 110,
+          follow: +$('simFollow').value,
+          onStep: (t) => run.step(t),
+          getMusic: () => (engine && engine.running ? { bpm: run.logic.bpm, beats: engine.recent } : null),
+        });
+        walker.start();
+      }
+      // 手でスペースキーを押すときは、直近の歩調で進む
+      gps = new Sim.SimGPS({
+        route: route,
+        getSpeed: () => (walker ? (walker.walking() ? walker.cad * stride / 60 : 0) : gait.cadence(performance.now()) * stride / 60),
+        onFix: (f) => run.logic.onFix(f),
+      });
+      gps.start();
+    } else {
+      root.addEventListener('devicemotion', onMotion);
+      root.addEventListener('deviceorientation', onOrient);
+      watchId = navigator.geolocation.watchPosition((p) => {
+        run.logic.onFix({ t: performance.now(), lat: p.coords.latitude, lon: p.coords.longitude, accuracy: p.coords.accuracy });
+      }, () => { /* 一時的に取れないときは次を待つ */ }, { enableHighAccuracy: true, maximumAge: 0, timeout: 30000 });
+    }
+    return run;
+  }
+
+  function fmtSlack(s) {
+    if (!isFinite(s)) return '—';
+    const a = Math.round(Math.abs(s));
+    return s >= 0 ? `${a}秒早い` : `${a}秒遅い`;
+  }
+
+  function render(run, now) {
+    const m = run.logic;
+    UI.phase((m.stopped && m.phase !== 'survey' ? '停止中 — ' : '') + (PHASE_TEXT[m.phase] || m.phase));
+    const rem = m.remaining();
+    const tl = m.timeLeftSec(now);
+    UI.setStat('sEl', UI.fmtTime(now - m.t0));
+    UI.setStat('sRem', isFinite(rem) ? Math.round(rem) + 'm' : 'GPS 待ち');
+    UI.setStat('sLeft', (tl < 0 ? '−' : '') + UI.fmtTime(Math.abs(tl) * 1000));
+    const cad = run.gait.cadence(now);
+    UI.setStat('sCad', cad ? UI.f1(cad) : '—');
+    UI.setStat('sBpm', run.engine ? (m.bpm > 0 ? UI.f1(m.bpm) : '—') : '（なし）');
+    UI.setStat('sSlack', fmtSlack(m.slack));
+    const info = $('runInfo');
+    const f = m.tracker.last;
+    let html = '';
+    if (m.cond.screen) {
+      const cls = isFinite(m.slack) ? (m.slack >= 0 ? 'early' : 'late') : '';
+      html = `<small>残り時間</small><b>${(tl < 0 ? '−' : '') + UI.fmtTime(Math.abs(tl) * 1000)}</b>` +
+        `<div>残り ${isFinite(rem) ? Math.round(rem) + 'm' : '—'}　<span class="${cls}">${fmtSlack(m.slack)}</span></div>`;
+    }
+    if (f && f.off > 40) html += `<div class="late">ルートから ${Math.round(f.off)}m 離れています</div>`;
+    info.innerHTML = html;
+    info.classList.toggle('hidden', !html);
+  }
+
+  function init(ui) {
+    UI = ui;
+    fillRoutes();
+    $('cRouteFile').addEventListener('change', onRouteFile);
+    $('cRoute').addEventListener('change', () => prefillClock());
+    $('cNatSpeed').addEventListener('change', () => prefillClock());
+    $('cArrive').addEventListener('input', () => { $('cArrive').dataset.touched = '1'; });
+    const syncClock = () => $('cClockRow').classList.toggle('hidden', $('cDifficulty').value !== 'clock');
+    $('cDifficulty').addEventListener('change', syncClock);
+    root.WSModes.C.onSetup = () => { syncClock(); prefillClock(); $('runInfo').classList.add('hidden'); };
+  }
+
+  root.WSModes = root.WSModes || {};
+  root.WSModes.C = {
+    id: 'C', filePrefix: 'walkC', needsMotion: true,
+    sub: '研究案C：電車に間に合わせる音楽 — 試行の設定',
+    startHint: 'はじめると位置情報とモーションの許可を求めます。最初の1分はふだんの速さで歩いてください（歩幅を測ります）。そのあと音楽のテンポで、着きたい時刻に合う速さに誘導します。走らず、信号を守ってください。着いたら音が鳴ります。',
+    simHint: 'スペースキー＝着地、S＝信号待ち（8秒）、P＝スマホをのぞく、E＝到着',
+    lockText: '歩いてください（着いたら音が鳴ります）',
+    lockHint: '着いたら長押しでロックを解除し、「到着した」を押してもよい',
+    finishText: '到着した（E）',
+    conditions: CONDITIONS, defaultCond: 'music', questions: QUESTIONS, trialCols: TRIAL_COLS, logCols: LOG_COLS,
+    stats: [['sEl', '経過'], ['sRem', '残りの距離'], ['sLeft', '着きたい時刻まで'], ['sSlack', 'このまま歩くと'], ['sCad', '歩調（歩/分）'], ['sBpm', 'テンポ（BPM）']],
+    init: init, start: start,
+    doneStats: (rec, f) => [
+      ['到着の誤差', isFinite(rec.arrivalErrSec) ? fmtSlack(-rec.arrivalErrSec) : '—'],
+      ['間に合った', rec.onTime === 1 ? 'はい' : rec.onTime === 0 ? 'いいえ' : '—'],
+      ['平均の速さ', f.f2(rec.avgSpeed) + ' m/秒'],
+      ['歩幅の推定', f.f2(rec.strideCalibM) + ' m'],
+      ['テンポの範囲', rec.bpmMin !== '' ? f.f1(rec.bpmMin) + '〜' + f.f1(rec.bpmMax) : 'なし'],
+      ['のぞいた回数', rec.peekCount],
+    ],
+  };
+})(this);
+
 // ===== app.js =====
 // app.js — 画面の共通部分（モードの切り替え、センサーの許可、ロック表示、アンケート、記録の書き出し）
 // 研究案ごとの画面は appA.js・appC.js・appD.js（window.WSModes に登録される）。
@@ -1183,6 +2148,7 @@
     $('setupSub').textContent = c.sub;
     $('startHint').textContent = c.startHint;
     $('simHint').textContent = c.simHint;
+    $('finishBtn').textContent = c.finishText || '';
     applyModeVisibility();
     if (c.onSetup) c.onSetup();
     fillSetup();
@@ -1445,6 +2411,7 @@
     $('start').addEventListener('click', start);
     $('latOpen').addEventListener('click', openLatency);
     $('lockBtn').addEventListener('click', () => showLock(true));
+    $('finishBtn').addEventListener('click', () => { if (S.run && S.run.finish && S.run.active()) S.run.finish('button'); });
     $('abortBtn').addEventListener('click', () => {
       if (!abortArmed) { abortArmed = true; $('abortBtn').textContent = 'もう一度押すと中止（保存しない）'; setTimeout(() => { abortArmed = false; $('abortBtn').textContent = '中止'; }, 3000); return; }
       abortArmed = false; $('abortBtn').textContent = '中止';

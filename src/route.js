@@ -118,6 +118,7 @@
       this.off = NaN;
       this.last = null;
       this.rejected = 0;
+      this.firstFull = null; // なめらかにする分がそろった最初の {t, s}（最初の1分の平均の速さに使う）
     }
 
     // fix = { t（ms）, lat, lon, accuracy（m） }。使えない値なら null
@@ -133,10 +134,23 @@
       const pr = this.route.project(x, y, isFinite(this.s) ? this.s : null);
       this.s = pr.s;
       this.off = pr.d;
-      this.hist.push({ t: fix.t, s: pr.s });
+      // 速さは、なめらかにする分（smoothN 回）がそろってから測る。そろう前は平均が遅れて動き、速さが小さく出るため
+      if (this.buf.length >= this.smoothN) {
+        this.hist.push({ t: fix.t, s: pr.s });
+        if (!this.firstFull) this.firstFull = { t: fix.t, s: pr.s };
+      }
       while (this.hist.length > 2 && fix.t - this.hist[1].t >= this.speedWindowMs) this.hist.shift();
       this.last = { t: fix.t, s: pr.s, off: pr.d, remaining: this.route.remaining(pr.s), accuracy: fix.accuracy, lat: fix.lat, lon: fix.lon };
       return this.last;
+    }
+
+    // since（ms）からいままでの平均の速さ（m/秒）。since を省くと、測り始めてからの平均
+    meanSpeed(since) {
+      if (!this.firstFull || !this.last) return NaN;
+      let a = this.firstFull;
+      if (since != null) for (const h of this.hist) if (h.t >= since) { a = h; break; }
+      const dt = (this.last.t - a.t) / 1000;
+      return dt > 0 ? Math.max(0, (this.last.s - a.s) / dt) : NaN;
     }
 
     remaining() { return isFinite(this.s) ? this.route.remaining(this.s) : NaN; }

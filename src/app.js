@@ -104,6 +104,7 @@
     $('setupSub').textContent = c.sub;
     $('startHint').textContent = c.startHint;
     $('simHint').textContent = c.simHint;
+    $('finishBtn').textContent = c.finishText || '';
     applyModeVisibility();
     if (c.onSetup) c.onSetup();
     fillSetup();
@@ -366,6 +367,7 @@
     $('start').addEventListener('click', start);
     $('latOpen').addEventListener('click', openLatency);
     $('lockBtn').addEventListener('click', () => showLock(true));
+    $('finishBtn').addEventListener('click', () => { if (S.run && S.run.finish && S.run.active()) S.run.finish('button'); });
     $('abortBtn').addEventListener('click', () => {
       if (!abortArmed) { abortArmed = true; $('abortBtn').textContent = 'もう一度押すと中止（保存しない）'; setTimeout(() => { abortArmed = false; $('abortBtn').textContent = '中止'; }, 3000); return; }
       abortArmed = false; $('abortBtn').textContent = '中止';

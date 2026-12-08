@@ -58,8 +58,11 @@
       }
     }
 
-    // 最初の1分が終わったら呼ぶ（以後は少しずつ更新）
-    lock() { this.locked = true; }
+    // 最初の1分が終わったら呼ぶ（以後は少しずつ更新）。value を渡すと、その値から始める
+    lock(value) {
+      if (value != null && isFinite(value)) this.value = clamp(value, this.min, this.max);
+      this.locked = true;
+    }
   }
 
   // テンポを決める。update() は updateMs ごとに呼ぶ
