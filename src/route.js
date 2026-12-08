@@ -118,7 +118,8 @@
       this.off = NaN;
       this.last = null;
       this.rejected = 0;
-      this.firstFull = null; // なめらかにする分がそろった最初の {t, s}（最初の1分の平均の速さに使う）
+      this.firstFull = null; // なめらかにする分がそろった最初の {t, s}
+      this.all = [];         // なめらかにした {t, s} を全部（最大 600）。最初の1分の平均の速さに使う
     }
 
     // fix = { t（ms）, lat, lon, accuracy（m） }。使えない値なら null
@@ -138,19 +139,26 @@
       if (this.buf.length >= this.smoothN) {
         this.hist.push({ t: fix.t, s: pr.s });
         if (!this.firstFull) this.firstFull = { t: fix.t, s: pr.s };
+        this.all.push({ t: fix.t, s: pr.s });
+        if (this.all.length > 600) this.all.shift();
       }
       while (this.hist.length > 2 && fix.t - this.hist[1].t >= this.speedWindowMs) this.hist.shift();
       this.last = { t: fix.t, s: pr.s, off: pr.d, remaining: this.route.remaining(pr.s), accuracy: fix.accuracy, lat: fix.lat, lon: fix.lon };
       return this.last;
     }
 
-    // since（ms）からいままでの平均の速さ（m/秒）。since を省くと、測り始めてからの平均
-    meanSpeed(since) {
-      if (!this.firstFull || !this.last) return NaN;
-      let a = this.firstFull;
-      if (since != null) for (const h of this.hist) if (h.t >= since) { a = h; break; }
-      const dt = (this.last.t - a.t) / 1000;
-      return dt > 0 ? Math.max(0, (this.last.s - a.s) / dt) : NaN;
+    // 測り始めて（なめらかにする分がそろって）からの平均の速さ（m/秒）。
+    // 最初と最後の2点だけだと GPS の揺れの影響が大きいので、全部の点に直線をあてはめた傾きを使う
+    meanSpeed() {
+      const a = this.all;
+      if (a.length < 2) return NaN;
+      const n = a.length;
+      let mt = 0, ms = 0;
+      for (const p of a) { mt += p.t; ms += p.s; }
+      mt /= n; ms /= n;
+      let num = 0, den = 0;
+      for (const p of a) { num += (p.t - mt) * (p.s - ms); den += (p.t - mt) * (p.t - mt); }
+      return den > 0 ? Math.max(0, num / den * 1000) : NaN;
     }
 
     remaining() { return isFinite(this.s) ? this.route.remaining(this.s) : NaN; }
