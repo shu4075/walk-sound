@@ -1,0 +1,102 @@
+"""シミュレーター（自動で歩くにせの歩行者）で研究案Aの1試行を最後まで通すテスト。
+
+使い方: python3 build.py && python3 test/test_modeA.py [--shots DIR]
+"""
+import sys
+import time
+from pathlib import Path
+
+from playwright.sync_api import sync_playwright
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _chrome import launch  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent
+HTML = ROOT / "dist" / "walk.html"
+SHOTS = None
+if "--shots" in sys.argv:
+    SHOTS = Path(sys.argv[sys.argv.index("--shots") + 1])
+    SHOTS.mkdir(parents=True, exist_ok=True)
+
+
+def shot(page, name):
+    if SHOTS:
+        page.screenshot(path=str(SHOTS / f"{name}.png"), full_page=True)
+
+
+def run_trial(page, cond_id, follow, cfg):
+    page.select_option("#cond", cond_id)
+    page.fill("#simFollow", str(follow))
+    page.evaluate("cfg => window.__ws.setConfig(cfg)", cfg)
+    page.click("#start")
+    page.wait_for_selector("#run:not(.hidden)")
+    # 同期まで進んだら「気づいた」を1回押す（ランプ中に押したいので少し待つ）
+    page.wait_for_function("window.__ws.mode && window.__ws.mode.phase === 'ramp'", timeout=30000)
+    time.sleep(1.0)
+    page.keyboard.press("n")
+    shot(page, f"run_{cond_id}")
+    page.wait_for_selector("#survey:not(.hidden)", timeout=60000)
+    shot(page, "survey_empty")
+    # アンケート：はい → 上がった、残りは 5,3,6,2
+    page.click('.q[data-q="q1"] button[data-v="はい"]')
+    page.click('.q[data-q="q1dir"] button[data-v="上がった"]')
+    for qid, v in [("q2", 5), ("q3", 3), ("q4", 6), ("q5", 2)]:
+        page.click(f'.q[data-q="{qid}"] button[data-v="{v}"]')
+    assert page.is_enabled("#submit")
+    shot(page, "survey_filled")
+    page.click("#submit")
+    page.wait_for_selector("#done:not(.hidden)")
+    shot(page, f"done_{cond_id}")
+    return page.evaluate("window.__ws.last")
+
+
+def main():
+    assert HTML.exists(), "先に python3 build.py を実行してください"
+    errors = []
+    with sync_playwright() as p:
+        browser = launch(p)
+        page = browser.new_page(viewport={"width": 420, "height": 900})
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.on("console", lambda m: m.type == "error" and errors.append(m.text))
+        page.goto(HTML.as_uri() + "?sim=1")
+        shot(page, "setup")
+
+        fast = {"calibMs": 3000, "syncMs": 6000, "rampMaxMs": 8000, "holdMs": 5000, "baseWindowMs": 4000}
+
+        # 1) よくつられる歩行者・上げる（8秒で +8%）→ ついてきた割合が大きい
+        rec = run_trial(page, "up2", 1.0, {**fast, "cond": {"rate": 60}})
+        print("trial1", {k: rec[k] for k in ["baseBpm", "tempoChangePct", "cadenceChangePct", "followRatio", "syncR", "noticeCount"]})
+        assert 95 < rec["baseBpm"] < 125, rec["baseBpm"]
+        assert 7 < rec["tempoChangePct"] < 9, rec["tempoChangePct"]
+        assert rec["followRatio"] > 0.4, rec["followRatio"]
+        assert rec["syncR"] > 0.8, rec["syncR"]
+        assert rec["noticeCount"] == 1 and rec["firstNoticePhase"] == "ramp"
+        assert rec["q1"] == "はい" and rec["q1dir"] == "上がった" and rec["q2"] == 5
+
+        # 2) つられない歩行者・下げる → ついてきた割合が小さい
+        page.click("#nextBtn")
+        rec2 = run_trial(page, "dn2", 0.0, {**fast, "cond": {"rate": 60}})
+        print("trial2", {k: rec2[k] for k in ["baseBpm", "tempoChangePct", "cadenceChangePct", "followRatio", "trial"]})
+        assert -9 < rec2["tempoChangePct"] < -7, rec2["tempoChangePct"]
+        assert abs(rec2["followRatio"]) < 0.35, rec2["followRatio"]
+        assert rec2["trial"] == 2
+
+        # CSV
+        trials_csv = page.evaluate("window.__ws.trialCSV()")
+        logs_csv = page.evaluate("window.__ws.logCSV()")
+        assert trials_csv.count("\n") == 3, trials_csv  # 見出し＋2行
+        assert "notice" in logs_csv and "step" in logs_csv and "beat" in logs_csv
+        print("logs rows", logs_csv.count("\n") - 1)
+
+        # ページを開き直しても記録が残っている
+        page.reload()
+        assert page.evaluate("window.__ws.data().trials.length") == 2
+        assert page.inner_text("#trialNo") == "3"
+        browser.close()
+
+    assert not errors, errors
+    print("\nOK: 2試行を最後まで通せた")
+
+
+if __name__ == "__main__":
+    main()
