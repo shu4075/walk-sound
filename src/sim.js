@@ -90,7 +90,40 @@
     }
   }
 
-  const Sim = { SimWalker: SimWalker, SimGPS: SimGPS };
+  // にせの加速度：着地の時刻のまわりに「ドン」という山を入れた、1秒 hz 回の加速度を出す。
+  // 着地の見つけ方（gait.js の push）を、PC でも本物と同じ道すじで試すため。
+  // getUpcoming() で、次に来る着地の時刻を教えてもらう（山は着地の少し前から立ち上がるため）
+  class SimAccel {
+    constructor(opt) {
+      this.hz = opt.hz || 60;
+      this.noise = opt.noise != null ? opt.noise : 0.4;
+      this.onSample = opt.onSample;
+      this.getUpcoming = opt.getUpcoming || (() => null);
+      this.steps = [];
+    }
+
+    addStep(t) { this.steps.push(t); if (this.steps.length > 8) this.steps.shift(); }
+
+    start() { this.timer = setInterval(() => this.sample(performance.now()), 1000 / this.hz); }
+    stop() { clearInterval(this.timer); }
+
+    sample(t) {
+      const g = () => Math.sqrt(-2 * Math.log(Math.random() + 1e-12)) * Math.cos(2 * Math.PI * Math.random());
+      let az = 9.8 + this.noise * g();
+      const up = this.getUpcoming();
+      const list = up != null ? this.steps.concat([up]) : this.steps;
+      for (const s of list) {
+        const d = (t - s) / 1000;
+        if (d > -0.2 && d < 0.3) {
+          az += 3.0 * Math.exp(-0.5 * Math.pow(d / 0.035, 2));          // 着地の衝撃
+          az += 1.0 * Math.exp(-0.5 * Math.pow((d - 0.15) / 0.08, 2));  // 押し出し（ゆるい山）
+        }
+      }
+      this.onSample(t, 0.3 * g(), 0.2 * g(), az);
+    }
+  }
+
+  const Sim = { SimWalker: SimWalker, SimGPS: SimGPS, SimAccel: SimAccel };
   if (typeof module !== 'undefined' && module.exports) module.exports = Sim;
   else root.Sim = Sim;
 })(this);

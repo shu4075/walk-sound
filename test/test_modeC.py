@@ -24,7 +24,7 @@ if "--shots" in sys.argv:
 LAT0, LON0 = 35.7058, 139.6658
 SHORT = {"type": "Feature", "properties": {"name": "テスト用 60m"},
          "geometry": {"type": "LineString", "coordinates": [[LON0, LAT0], [LON0, LAT0 + 60 / 111194.9]]}}
-FAST = {"route": SHORT, "calibMs": 15000, "updateMs": 1000, "warnAfterMs": 3000, "marginSec": 3}
+FAST = {"route": SHORT, "calibMs": 22000, "updateMs": 1000, "warnAfterMs": 3000, "marginSec": 3}
 KEYS = ["arrivalErrSec", "onTime", "strideCalibM", "naturalCadence", "bpmMin", "bpmMax", "warnCount", "peekCount", "stoppedSec"]
 
 

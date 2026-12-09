@@ -173,7 +173,75 @@
     }
   }
 
-  const RouteMath = { Route: Route, RouteTracker: RouteTracker, parseGeoJSON: parseGeoJSON };
+  // ルートのないとき（研究案A）用：GPS で歩いた道のりを足していき、区間の平均の速さを出す
+  // ・精度が maxAccuracy より悪い値は使わない ・smoothN 回分を平均してなめらかにする
+  // ・揺れで道のりが増えすぎないよう、anchorMs ごとの点どうしの距離だけを足す
+  // ・なめらかにした分の遅れ（(smoothN−1)/2 回分）を時刻から引いておく
+  class PathTracker {
+    constructor(opt) {
+      opt = opt || {};
+      this.maxAccuracy = opt.maxAccuracy != null ? opt.maxAccuracy : 30;
+      this.smoothN = opt.smoothN != null ? opt.smoothN : 5;
+      this.anchorMs = opt.anchorMs != null ? opt.anchorMs : 5000;
+      this.buf = [];
+      this.gaps = [];
+      this.anchors = []; // {t, x, y, d（そこまでの道のり m）}
+      this.lastFixT = null;
+      this.origin = null;
+      this.rejected = 0;
+    }
+
+    push(fix) {
+      if (!fix || !isFinite(fix.lat) || !isFinite(fix.lon)) return false;
+      if (fix.accuracy != null && fix.accuracy > this.maxAccuracy) { this.rejected++; return false; }
+      if (!this.origin) this.origin = { lat: fix.lat, lon: fix.lon, kx: Math.cos(fix.lat * RAD) * R_EARTH * RAD, ky: R_EARTH * RAD };
+      const o = this.origin;
+      if (this.lastFixT !== null) { this.gaps.push(fix.t - this.lastFixT); if (this.gaps.length > 20) this.gaps.shift(); }
+      this.lastFixT = fix.t;
+      this.buf.push({ x: (fix.lon - o.lon) * o.kx, y: (fix.lat - o.lat) * o.ky });
+      if (this.buf.length > this.smoothN) this.buf.shift();
+      if (this.buf.length < this.smoothN) return true;
+      let x = 0, y = 0;
+      for (const p of this.buf) { x += p.x; y += p.y; }
+      x /= this.buf.length; y /= this.buf.length;
+      const gs = this.gaps.slice().sort((a, b) => a - b);
+      const gap = gs.length ? gs[Math.floor(gs.length / 2)] : 1000;
+      const t = fix.t - (this.smoothN - 1) / 2 * gap;
+      this.tip = { t: t, x: x, y: y };
+      const last = this.anchors[this.anchors.length - 1];
+      if (!last) this.anchors.push({ t: t, x: x, y: y, d: 0 });
+      else if (t - last.t >= this.anchorMs) this.anchors.push({ t: t, x: x, y: y, d: last.d + Math.hypot(x - last.x, y - last.y) });
+      return true;
+    }
+
+    // 道のりの点の一覧。最後の点のあとの、いちばん新しい位置も足す（終わりの数秒を落とさないため）
+    points() {
+      const a = this.anchors, last = a[a.length - 1], tip = this.tip;
+      if (!last || !tip || tip.t - last.t < 1000) return a;
+      return a.concat([{ t: tip.t, x: tip.x, y: tip.y, d: last.d + Math.hypot(tip.x - last.x, tip.y - last.y) }]);
+    }
+
+    // 時刻 t までの道のり（m）。記録の外なら NaN
+    distAt(t) {
+      const a = this.points();
+      if (a.length < 2 || t < a[0].t || t > a[a.length - 1].t) return NaN;
+      let i = 1;
+      while (i < a.length - 1 && a[i].t < t) i++;
+      const p = a[i - 1], q = a[i];
+      return p.d + (q.d - p.d) * (t - p.t) / (q.t - p.t);
+    }
+
+    // t1〜t2 の平均の速さ（m/秒）。範囲が記録の外にはみ出したら、記録のある部分だけを使う
+    speedBetween(t1, t2) {
+      const a = this.points();
+      if (a.length < 2) return NaN;
+      t1 = Math.max(t1, a[0].t); t2 = Math.min(t2, a[a.length - 1].t);
+      if (t2 - t1 < 3000) return NaN;
+      return (this.distAt(t2) - this.distAt(t1)) / ((t2 - t1) / 1000);
+    }
+  }
+
+  const RouteMath = { Route: Route, RouteTracker: RouteTracker, PathTracker: PathTracker, parseGeoJSON: parseGeoJSON };
   if (typeof module !== 'undefined' && module.exports) module.exports = RouteMath;
   else root.RouteMath = RouteMath;
 })(this);

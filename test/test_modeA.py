@@ -32,11 +32,11 @@ def run_trial(page, cond_id, follow, cfg, cue="music"):
     page.click("#start")
     page.wait_for_selector("#run:not(.hidden)")
     # 同期まで進んだら「気づいた」を1回押す（ランプ中に押したいので少し待つ）
-    page.wait_for_function("window.__ws.mode && window.__ws.mode.phase === 'ramp'", timeout=30000)
+    page.wait_for_function("window.__ws.mode && window.__ws.mode.phase === 'ramp'", timeout=60000)
     time.sleep(1.0)
     page.keyboard.press("n")
     shot(page, f"run_{cond_id}")
-    page.wait_for_selector("#survey:not(.hidden)", timeout=60000)
+    page.wait_for_selector("#survey:not(.hidden)", timeout=120000)
     shot(page, "survey_empty")
     # アンケート：はい → 上がった、残りは 5,3,6,2
     page.click('.q[data-q="q1"] button[data-v="はい"]')
@@ -96,22 +96,37 @@ def main():
         assert rec3["syncR"] > 0.8, rec3["syncR"]
         assert rec3["followRatio"] > 0.4, rec3["followRatio"]
         assert rec["cue"] == "音楽" and rec["q6"] == 5
+        assert rec["gps"] == 0
+
+        # 4) GPS で歩く速さ：よくつられる歩行者（歩幅は一定）→ 速さは歩調と同じだけ上がり、歩幅は変わらない
+        page.click("#nextBtn")
+        page.check("#aGps")
+        page.fill("#simStride", "0.75")
+        page.fill("#max", "15")
+        rec4 = run_trial(page, "up2", 1.0, {**fast, "syncMs": 30000, "rampMaxMs": 10000, "holdMs": 30000, "cond": {"rate": 120}})
+        keys = ["cadenceChangePct", "syncSpeed", "holdSpeed", "speedChangePct", "syncStride", "holdStride", "strideChangePct", "gpsFixes"]
+        print("trial4", {k: rec4[k] for k in keys})
+        assert rec4["gps"] == 1 and rec4["gpsFixes"] > 30
+        assert 0.6 < rec4["syncSpeed"] < 1.8 and 0.55 < rec4["syncStride"] < 0.95, rec4
+        assert rec4["cadenceChangePct"] > 8, rec4["cadenceChangePct"]
+        assert abs(rec4["speedChangePct"] - rec4["cadenceChangePct"]) < 12, rec4  # にせ GPS は ±3m 揺れる。30秒の区間だと速さに ±5% くらいの誤差
+        assert abs(rec4["strideChangePct"]) < 12, rec4["strideChangePct"]
 
         # CSV
         trials_csv = page.evaluate("window.__ws.trialCSV()")
         logs_csv = page.evaluate("window.__ws.logCSV()")
-        assert trials_csv.count("\n") == 4, trials_csv  # 見出し＋3行
-        assert "notice" in logs_csv and "step" in logs_csv and "beat" in logs_csv
+        assert trials_csv.count("\n") == 5, trials_csv  # 見出し＋4行
+        assert "notice" in logs_csv and "step" in logs_csv and "beat" in logs_csv and ",gps," in logs_csv
         print("logs rows", logs_csv.count("\n") - 1)
 
         # ページを開き直しても記録が残っている
         page.reload()
-        assert page.evaluate("window.__ws.data().trials.length") == 3
-        assert page.inner_text("#trialNo") == "4"
+        assert page.evaluate("window.__ws.data().trials.length") == 4
+        assert page.inner_text("#trialNo") == "5"
         browser.close()
 
     assert not errors, errors
-    print("\nOK: 研究案A の3試行（音楽2・足音1）を最後まで通せた")
+    print("\nOK: 研究案A の4試行（音楽2・足音1・GPS 1）を最後まで通せた")
 
 
 if __name__ == "__main__":

@@ -163,6 +163,7 @@
     $('runStats').innerHTML = c.stats.map(([id, label]) => `<div class="stat"><small>${label}</small><b id="${id}">—</b></div>`).join('');
     show('run');
     $('runTimeline').classList.add('hidden');
+    $('tlLegend').innerHTML = '<i style="background:#1d1d1f"></i>着地<i style="background:#2f6fd6"></i>鳴らした足音（直近4秒）';
     if (c.onRunShown) c.onRunShown();
     if (!S.sim && run.useLock !== false) showLock(true);
     S.tick = setInterval(() => { if (S.run) { S.run.update(performance.now()); render(); } }, 100);
@@ -250,6 +251,25 @@
       d.appendChild(p);
       const opts = document.createElement('div');
       opts.className = 'opts';
+      if (q.number) {
+        // 数を入れる質問（自分で数えた歩数など）
+        const inp = document.createElement('input');
+        inp.type = 'number'; inp.inputMode = 'numeric'; inp.min = 0;
+        inp.addEventListener('input', () => {
+          if (inp.value === '') delete S.answers[q.id]; else S.answers[q.id] = +inp.value;
+          refreshSurvey(questions);
+        });
+        d.appendChild(inp);
+        const skip = document.createElement('button');
+        skip.textContent = '答えない';
+        skip.dataset.v = 'NA';
+        skip.style.marginTop = '6px';
+        skip.addEventListener('click', () => { inp.value = ''; S.answers[q.id] = 'NA'; refreshSurvey(questions); });
+        opts.appendChild(skip);
+        d.appendChild(opts);
+        box.appendChild(d);
+        continue;
+      }
       if (q.slider) {
         const r = document.createElement('input');
         r.type = 'range'; r.min = 0; r.max = 100; r.step = 1; r.value = 50;
@@ -309,7 +329,7 @@
   function submit() {
     const c = ctrl();
     const rec = Object.assign({ mode: S.modeId, participant: S.pid, trial: S.trial, sim: S.sim ? 1 : 0, fast: FAST ? 1 : 0 },
-      S.run.record(), S.answers);
+      S.run.record(S.answers), S.answers);
     const data = loadData();
     data.trials.push(rec);
     for (const r of S.run.logRows()) data.logs.push(Object.assign({ mode: S.modeId, participant: S.pid, trial: S.trial }, r));

@@ -77,6 +77,7 @@
       <button data-mode="A">研究案A：気づかないテンポ誘導<small>音楽のテンポを少しずつ変えて、歩く速さが変わるかを見る</small></button>
       <button data-mode="C">研究案C：電車に間に合わせる音楽<small>着きたい時刻に合わせて、音楽のテンポで歩く速さを誘導する</small></button>
       <button data-mode="D">研究案D：足音で階段をラクにする<small>階段を上るとき、イヤホンから軽い／重い足音を鳴らす</small></button>
+      <button data-mode="T">測定の確認：歩数が正しく測れているか<small>着地を見つけるたびに「ピッ」と鳴らす。自分で数えた歩数と比べる</small></button>
     </div>
   </div>
 
@@ -89,6 +90,7 @@
       <option value="steps">自分の足音</option>
       <option value="both">音楽＋足音</option>
     </select></label>
+    <label class="row m-A"><span>GPS で歩く速さも記録<span class="hint">外を歩くとき。同期と維持の速さ・歩幅を出す（屋内では測れない）</span></span><input type="checkbox" id="aGps"></label>
     <label class="row m-A"><span>上限（%）<span class="hint">ランプで変える最大の幅</span></span><input type="number" id="max" value="10" min="1" max="30" step="1"></label>
     <label class="row m-C">時間の厳しさ <select id="cDifficulty">
       <option value="easy">余裕（ふだんの速さで1分前に着く）</option>
@@ -101,6 +103,11 @@
     <label class="row m-C">ルート <select id="cRoute"></select></label>
     <label class="row m-C"><span>ルートを読み込む<span class="hint">GeoJSON の線（LineString）</span></span><input type="file" id="cRouteFile" accept=".geojson,.json,application/geo+json,application/json" style="max-width:55%"></label>
     <label class="row m-D"><span>測定の足踏み（秒）<span class="hint">階段の下で、音なしで歩調を測る</span></span><input type="number" id="dCalibSec" value="10" min="3" max="60" step="1"></label>
+  </div>
+
+  <div class="card m-T">
+    <label class="row"><span>着地で「ピッ」と鳴らす<span class="hint">足が着いた瞬間に鳴っているかを耳で確かめる</span></span><input type="checkbox" id="tBeep" checked></label>
+    <label class="row"><span>加速度をそのまま記録<span class="hint">歩行ログ CSV に1秒60行くらい入る（最大10分）</span></span><input type="checkbox" id="tRaw" checked></label>
   </div>
 
   <div class="card m-A m-C">
@@ -137,7 +144,7 @@
       <label class="row">自動で歩く <input type="checkbox" id="autoWalk" checked></label>
       <label class="row">にせ歩行者の歩調 <input type="number" id="simCad" value="110" step="1"></label>
       <label class="row m-A m-C"><span>音楽へのつられやすさ<span class="hint">0＝まったくつられない、1＝よくつられる</span></span><input type="number" id="simFollow" value="0.6" step="0.1" min="0" max="1"></label>
-      <label class="row m-C"><span>にせ歩行者の歩幅（m）<span class="hint">にせ GPS はルートの上を「歩調×歩幅」の速さで進む</span></span><input type="number" id="simStride" value="0.7" step="0.05"></label>
+      <label class="row m-A m-C"><span>にせ歩行者の歩幅（m）<span class="hint">にせ GPS はルートの上を「歩調×歩幅」の速さで進む</span></span><input type="number" id="simStride" value="0.7" step="0.05"></label>
       <label class="row m-D"><span>にせ歩行者の歩数<span class="hint">この歩数で上り終える</span></span><input type="number" id="simSteps" value="40" step="1" min="5"></label>
     </div>
   </div>
@@ -154,10 +161,10 @@
   <div class="grid" id="runStats"></div>
   <div id="runTimeline" class="hidden">
     <canvas class="tl" id="tl" width="600" height="120"></canvas>
-    <div class="legend"><i style="background:#1d1d1f"></i>着地<i style="background:#2f6fd6"></i>鳴らした足音（直近4秒）</div>
+    <div class="legend" id="tlLegend"></div>
   </div>
   <button id="noticeBtn" class="wide m-A">テンポが変わった気がした（N）</button>
-  <button id="finishBtn" class="wide m-C m-D">上り終えた（E）</button>
+  <button id="finishBtn" class="wide m-C m-D m-T">上り終えた（E）</button>
   <div class="btns" style="margin-top:8px">
     <button id="lockBtn">ロック表示にする</button>
     <button id="abortBtn">中止</button>

@@ -53,8 +53,25 @@
   const TRIAL_COLS = ['participant', 'trial', 'condId', 'condLabel', 'cue', 'pattern', 'startedAt', 'kind', 'dir', 'rate', 'max', 'stepSize',
     'calibCadence', 'baseBpm', 'holdTempo', 'holdCadence', 'tempoChangePct', 'cadenceChangePct', 'followRatio',
     'syncR', 'syncOffsetMs', 'holdR', 'holdOffsetMs', 'noticeCount', 'firstNoticeSec', 'firstNoticePhase', 'firstNoticePct',
+    'gps', 'syncSpeed', 'holdSpeed', 'speedChangePct', 'syncStride', 'holdStride', 'strideChangePct', 'gpsFixes', 'gpsRejected',
     'q1', 'q1dir', 'q2', 'q3', 'q4', 'q5', 'q6', 'q7', 'soundSource', 'durationSec', 'stepLagMs', 'outLagMs', 'sim', 'fast'];
-  const LOG_COLS = ['type', 't', 'phase', 'cadence', 'bpm', 'offsetMs', 'changePct', 'source'];
+  const LOG_COLS = ['type', 't', 'phase', 'cadence', 'bpm', 'offsetMs', 'changePct', 'source', 'lat', 'lon', 'accuracy'];
+
+  // 段階ごとの速さ（m/秒）・歩幅（m）を、GPS の道のりと着地から出す
+  // 段階の範囲＝その段階に入っていた着地の最初〜最後。歩幅＝速さ÷（歩数/秒）
+  function gaitBySpeed(steps, path, phase) {
+    const s = steps.filter((x) => x.phase === phase);
+    if (s.length < 6) return { speed: NaN, stride: NaN };
+    const t1 = s[0].t, t2 = s[s.length - 1].t;
+    const speed = path.speedBetween(t1, t2);
+    const stepsPerSec = (s.length - 1) / ((t2 - t1) / 1000);
+    return { speed: speed, stride: speed / stepsPerSec };
+  }
+
+  // シミュレーター用：まっすぐ2km のにせのルート（GPS の点を作るだけに使う）
+  function simLine() {
+    return new RouteMath.Route({ type: 'Feature', geometry: { type: 'LineString', coordinates: [[139.66, 35.70], [139.682, 35.70]] } }, 'line');
+  }
 
   const PHASE_TEXT = { calib: '無音で歩調を測定中', sync: '同期（歩調に合わせる）', ramp: 'ランプ（テンポを変えている）', hold: '維持', survey: 'アンケートへ' };
 
@@ -86,7 +103,15 @@
     }, v);
     const patternName = cue === 'steps' ? '' : Beat.PATTERNS[+$('pattern').value].name;
     const outLagMs = +$('outLag').value || 0;
-    let walker = null;
+    let walker = null, gps = null, watchId = null;
+    const useGps = $('aGps').checked;
+    const path = useGps ? new RouteMath.PathTracker() : null;
+    const fixes = [];
+    const onFix = (f) => {
+      if (!run.active()) return;
+      fixes.push(f);
+      path.push(f);
+    };
     const run = {
       gait: gait, engine: engine, logic: null,
       questions: cue === 'music' ? QUESTIONS : QUESTIONS.concat([Q_STEPS]),
@@ -101,16 +126,32 @@
       stop: () => {
         root.removeEventListener('devicemotion', onMotion);
         if (walker) walker.stop();
-        walker = null;
+        if (gps) gps.stop();
+        if (watchId !== null) navigator.geolocation.clearWatch(watchId);
+        walker = null; gps = null; watchId = null;
         engine.stop();
       },
       render: (now) => render(run, now),
       record: () => Object.assign({
         condId: built.condDef.id, condLabel: built.condDef.label, cue: CUES[cue], pattern: patternName, outLagMs: outLagMs,
         soundSource: v ? (v.source === 'recorded' ? '録音' : '合成') : '',
-      }, run.logic.summary()),
-      logRows: () => run.logic.logRows(),
+      }, run.logic.summary(), speedSummary()),
+      logRows: () => {
+        const rows = run.logic.logRows();
+        for (const f of fixes) rows.push({ type: 'gps', t: f.t - run.logic.t0, lat: f.lat, lon: f.lon, accuracy: f.accuracy });
+        return rows.sort((p, q) => p.t - q.t);
+      },
     };
+    function speedSummary() {
+      if (!useGps) return { gps: 0 };
+      const sy = gaitBySpeed(run.logic.steps, path, 'sync'), ho = gaitBySpeed(run.logic.steps, path, 'hold');
+      const pct = (a, b) => (isFinite(a) && isFinite(b) && a > 0 ? (b / a - 1) * 100 : NaN);
+      return {
+        gps: 1, syncSpeed: sy.speed, holdSpeed: ho.speed, speedChangePct: pct(sy.speed, ho.speed),
+        syncStride: sy.stride, holdStride: ho.stride, strideChangePct: pct(sy.stride, ho.stride),
+        gpsFixes: fixes.length, gpsRejected: path.rejected,
+      };
+    }
     function onMotion(e) {
       const a = e.accelerationIncludingGravity;
       if (!a || a.x == null) return;
@@ -132,8 +173,21 @@
         });
         walker.start();
       }
+      if (useGps) {
+        const stride = +$('simStride').value || 0.7;
+        gps = new Sim.SimGPS({
+          route: simLine(), onFix: onFix,
+          getSpeed: () => (walker ? (walker.walking() ? walker.cad * stride / 60 : 0) : gait.cadence(performance.now()) * stride / 60),
+        });
+        gps.start();
+      }
     } else {
       root.addEventListener('devicemotion', onMotion);
+      if (useGps && navigator.geolocation) {
+        watchId = navigator.geolocation.watchPosition((p) => {
+          onFix({ t: performance.now(), lat: p.coords.latitude, lon: p.coords.longitude, accuracy: p.coords.accuracy });
+        }, () => {}, { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 });
+      }
     }
     return run;
   }
@@ -185,6 +239,8 @@
       ['維持の歩調の変化', f.f1(rec.cadenceChangePct) + '%'],
       ['ついてきた割合', f.f2(rec.followRatio)],
       ['同期の揃い具合 R', f.f2(rec.syncR)],
+      ['歩く速さの変化', rec.gps ? f.f1(rec.speedChangePct) + '%（' + f.f2(rec.syncSpeed) + '→' + f.f2(rec.holdSpeed) + ' m/秒）' : 'GPS なし'],
+      ['歩幅の変化', rec.gps ? f.f1(rec.strideChangePct) + '%' : '—'],
       ['気づいた（最初）', rec.noticeCount ? f.f1(rec.firstNoticePct) + '% の時点' : 'なし'],
     ],
   };

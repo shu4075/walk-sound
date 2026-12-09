@@ -16,7 +16,7 @@ ORDER = [
     "route.js", "pace.js", "stepsound.js",
     "modeA.js", "modeC.js", "modeD.js",
     "sim.js",
-    "appA.js", "appC.js", "appD.js",
+    "appA.js", "appC.js", "appD.js", "appT.js",
     "app.js",
 ]
 SOUND_TYPES = {".wav": "audio/wav", ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".ogg": "audio/ogg"}
